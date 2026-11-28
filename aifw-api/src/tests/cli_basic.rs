@@ -169,6 +169,57 @@ async fn geoip_rules_and_database() {
     cli.run(&["geoip", "add", "--country", "ZZZ", "--action", "block"])
         .await
         .code(6);
+
+    // #735: direction, allow-list rules are inbound only, policy + check.
+    cli.run(&["geoip", "enable", &id]).await.ok();
+    cli.run(&[
+        "geoip",
+        "edit",
+        &id,
+        "--action",
+        "block",
+        "--direction",
+        "both",
+    ])
+    .await
+    .ok();
+    let row = &cli.run(&["geoip", "list", "-o", "json"]).await.json()["data"][0];
+    assert_eq!(row["direction"], "both");
+    assert_eq!(row["table"], "aifw_geoip_block_in,aifw_geoip_block_out");
+    cli.run(&[
+        "geoip",
+        "add",
+        "--country",
+        "US",
+        "--action",
+        "allow",
+        "--direction",
+        "out",
+    ])
+    .await
+    .code(6);
+    let p = cli.run(&["geoip", "policy"]).await;
+    p.ok();
+    assert!(
+        p.out.contains("Mode:")
+            && p.out.contains("Blocked inbound:")
+            && p.out.contains("Blocked outbound:"),
+        "{}",
+        p.out
+    );
+    let pj = cli.run(&["geoip", "status", "-o", "json"]).await.json();
+    assert_eq!(
+        pj["data"]["mode"], "off",
+        "CN has no networks without a database"
+    );
+    let c = cli.run(&["geoip", "check", "192.0.2.1"]).await;
+    c.ok();
+    assert!(
+        c.out.contains("192.0.2.1") && c.out.contains("inbound allowed"),
+        "{}",
+        c.out
+    );
+    cli.run(&["geoip", "reset-traffic", "--yes"]).await.ok();
     cli.run(&["geoip", "rm", &id, "--yes"]).await.ok();
 }
 

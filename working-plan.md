@@ -143,15 +143,23 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
       capped at 1000 pairs per apply.
 
 ## Phase 4 — API and CLI
-- [ ] Rules CRUD carries `direction`; errors go through `engine_error`.
-- [ ] `GET /geoip/policy`: mode (off / blocklist / allow-list / both), WAN
+- [x] Rules CRUD carries `direction`; errors go through `engine_error`.
+- [x] `GET /geoip/policy`: mode (off / blocklist / allow-list / both), WAN
       interfaces, per-table entry counts (raw → aggregated), table-entries
       usage against the limit, label hit counters, rows without a country.
-- [ ] `GET /geoip/check/{ip}`: country plus the verdict GeoIP would give
+- [x] `GET /geoip/check/{ip}`: country plus the verdict GeoIP would give
       (blocked in / blocked out / allowed / not covered).
-- [ ] CLI: `aifw geoip add|update --direction`, `aifw geoip policy`,
+- [x] CLI: `aifw geoip add|update --direction`, `aifw geoip policy`,
       `aifw geoip check <ip>`. Add the new GETs to `READ_ONLY_PATHS`, add CLI
       integration tests, and keep `compat_tests` green.
+- [x] `POST /geoip/traffic/reset`; `GET /geoip/policy` carries blocked
+      in/out packets + bytes and `since`.
+- [x] Write handlers return message bodies (400 reason, 409 lockout with
+      the client's address and country) instead of a bare status, so the
+      UI and CLI can explain a refusal. Lockout guard also covers delete.
+- [x] CLI: `aifw geoip policy|status`, `check <ip>`, `reset-traffic`,
+      `--direction`, `--confirm-lockout`; DIRECTION column;
+      `human_bytes` moved to `cli::output`.
 
 ## Phase 5 — UI (thorough UX pass)
 - [ ] `lib/api/geoip.ts` types, `useGeoIp` hook (#428 layering).

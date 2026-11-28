@@ -15,18 +15,36 @@ use crate::cli::{Ctx, Format, col, prompt, wide};
 #[derive(Debug, Subcommand)]
 pub enum GeoipCmd {
     /// Add a country rule
+    #[command(after_help = "\
+Geo-IP only ever blocks. `block` drops traffic from (and with --direction
+out|both, to) the country. `allow` puts the country on the inbound
+allow-list: once any allow rule exists, new inbound WAN connections from
+every other country are dropped. Traffic that geo-IP lets through still
+goes through the firewall rules.
+
+EXAMPLES:
+    aifw geoip add --country RU --action block
+    aifw geoip add --country CN --action block --direction both
+    aifw geoip add --country US --action allow        # allow-list: US only")]
     Add {
         /// ISO country code, e.g. CN
         #[arg(long)]
         country: String,
-        /// block or allow
+        /// block, or allow (inbound allow-list)
         #[arg(long)]
         action: String,
+        /// Traffic a block applies to: in (default), out or both
+        #[arg(long)]
+        direction: Option<String>,
+        /// Operator note (not rendered into pf)
         #[arg(long)]
         label: Option<String>,
         /// Create it disabled
         #[arg(long)]
         disabled: bool,
+        /// Apply even if it blocks the address you are connecting from
+        #[arg(long)]
+        confirm_lockout: bool,
     },
     /// Change a country rule
     Edit {
@@ -35,13 +53,32 @@ pub enum GeoipCmd {
         country: Option<String>,
         #[arg(long)]
         action: Option<String>,
+        /// in, out or both
+        #[arg(long)]
+        direction: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        /// Apply even if it blocks the address you are connecting from
+        #[arg(long)]
+        confirm_lockout: bool,
     },
     /// Delete a country rule
     #[command(visible_alias = "rm")]
     Remove {
         id: String,
+        #[arg(short, long)]
+        yes: bool,
+        /// Apply even if it blocks the address you are connecting from
+        #[arg(long)]
+        confirm_lockout: bool,
+    },
+    /// Enforcement mode, tables, capacity and blocked traffic
+    #[command(visible_alias = "status")]
+    Policy,
+    /// Would the policy block this IP? (country + verdict)
+    Check { ip: String },
+    /// Zero the blocked-traffic counters
+    ResetTraffic {
         #[arg(short, long)]
         yes: bool,
     },
@@ -94,6 +131,7 @@ const COLS: &[crate::cli::output::Col] = &[
     col("ID", "/id"),
     col("COUNTRY", "/country"),
     col("ACTION", "/action"),
+    col("DIRECTION", "/direction"),
     col("STATUS", "/status"),
     col("CIDRS", "/cidr_count"),
     col("LABEL", "/label"),
@@ -147,6 +185,91 @@ fn print_database(ctx: &mut Ctx, st: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn traffic(t: &Value) -> String {
+    format!(
+        "{} packets, {}",
+        t["packets"].as_u64().unwrap_or(0),
+        crate::cli::output::human_bytes(t["bytes"].as_u64().unwrap_or(0))
+    )
+}
+
+fn print_policy(ctx: &mut Ctx, p: &Value) {
+    let mode = match p["mode"].as_str().unwrap_or("off") {
+        "off" => "off (no active rules)",
+        "blocklist" => "blocklist",
+        "allowlist" => "allow-list (inbound from other countries is dropped)",
+        "both" => "allow-list + blocks",
+        other => other,
+    }
+    .to_string();
+    let wan = p["wan_interfaces"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| "all interfaces (no WAN role set)".into());
+    ctx.io.println(&format!("Mode:            {mode}"));
+    ctx.io.println(&format!("WAN interfaces:  {wan}"));
+    let since = p["traffic"]["since"].as_str().unwrap_or("?");
+    ctx.io.println(&format!(
+        "Blocked inbound:  {}",
+        traffic(&p["traffic"]["inbound"])
+    ));
+    ctx.io.println(&format!(
+        "Blocked outbound: {}",
+        traffic(&p["traffic"]["outbound"])
+    ));
+    ctx.io.println(&format!("  (since {since})"));
+    let limit = p["table_entries_limit"]
+        .as_u64()
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| "n/a".into());
+    ctx.io.println(&format!(
+        "Table entries:   {} (pf limit {limit}, needs {}; ~{})",
+        p["entries"],
+        p["required_table_entries"],
+        crate::cli::output::human_bytes(p["memory_bytes"].as_u64().unwrap_or(0))
+    ));
+    if let Some(tables) = p["tables"].as_array() {
+        for t in tables {
+            ctx.io.println(&format!(
+                "  {:<22} {}",
+                t["name"].as_str().unwrap_or("?"),
+                t["entries"]
+            ));
+        }
+    }
+    if let Some(e) = p["empty_countries"].as_array().filter(|a| !a.is_empty()) {
+        let list: Vec<&str> = e.iter().filter_map(Value::as_str).collect();
+        ctx.io.println(&format!(
+            "Warning: no networks in the database for {}",
+            list.join(", ")
+        ));
+    }
+}
+
+fn verdict_line(ip: &str, r: &Value) -> String {
+    let country = r["country"].as_str().unwrap_or("unknown country");
+    let v = &r["verdict"];
+    let inbound = if v["in_blocklist"] == true {
+        "inbound BLOCKED (country block)"
+    } else if v["outside_allowlist"] == true {
+        "inbound BLOCKED (not on the allow-list)"
+    } else {
+        "inbound allowed by geo-IP"
+    };
+    let outbound = if v["blocked_out"] == true {
+        "outbound BLOCKED"
+    } else {
+        "outbound allowed by geo-IP"
+    };
+    format!("{ip}: {country} — {inbound}; {outbound}")
+}
+
 async fn find(client: &aifw_client::Client, id: &str) -> anyhow::Result<Value> {
     let all = client.get("/geoip").await?;
     crate::cli::output::rows(&all)
@@ -160,6 +283,7 @@ fn to_request(r: &Value) -> Value {
     json!({
         "country_code": r["country"],
         "action": r["action"],
+        "direction": r["direction"],
         "status": r["status"],
         "label": r["label"],
     })
@@ -184,14 +308,18 @@ pub async fn run(ctx: &mut Ctx, cmd: GeoipCmd) -> anyhow::Result<()> {
         GeoipCmd::Add {
             country,
             action,
+            direction,
             label,
             disabled,
+            confirm_lockout,
         } => {
             let body = Fields::new()
                 .set("country_code", country.to_ascii_uppercase())
                 .set("action", action)
+                .opt("direction", direction)
                 .opt("label", label)
                 .flag("status", disabled, "disabled")
+                .flag("confirm_lockout", confirm_lockout, true)
                 .into_value();
             let v = client.post("/geoip", &body).await?;
             if ctx.format().is_structured() {
@@ -199,10 +327,11 @@ pub async fn run(ctx: &mut Ctx, cmd: GeoipCmd) -> anyhow::Result<()> {
             }
             let r = crate::cli::output::item(&v);
             ctx.io.println(&format!(
-                "Added geoip rule {} ({} {})",
+                "Added geoip rule {} ({} {}, {})",
                 r["id"].as_str().unwrap_or("?"),
                 r["action"].as_str().unwrap_or("?"),
-                r["country"].as_str().unwrap_or("?")
+                r["country"].as_str().unwrap_or("?"),
+                r["direction"].as_str().unwrap_or("in")
             ));
             Ok(())
         }
@@ -210,23 +339,65 @@ pub async fn run(ctx: &mut Ctx, cmd: GeoipCmd) -> anyhow::Result<()> {
             id,
             country,
             action,
+            direction,
             label,
+            confirm_lockout,
         } => {
-            let current = to_request(&find(&client, &id).await?);
+            let mut current = to_request(&find(&client, &id).await?);
+            // Turning a block into an allow-list entry resets the
+            // direction (allow-list is inbound only).
+            if action.as_deref() == Some("allow") && direction.is_none() {
+                current["direction"] = json!("in");
+            }
             let flags = Fields::new()
                 .opt("country_code", country.map(|c| c.to_ascii_uppercase()))
                 .opt("action", action)
+                .opt("direction", direction)
                 .opt("label", label);
-            let body = crate::cli::body::for_update(&mut ctx.io, current, None, flags)?;
+            let mut body = crate::cli::body::for_update(&mut ctx.io, current, None, flags)?;
+            if confirm_lockout {
+                body["confirm_lockout"] = json!(true);
+            }
             let v = client.put(&format!("/geoip/{id}"), &body).await?;
             ctx.message(&v, &format!("Updated geoip rule {id}"))
         }
         GeoipCmd::Enable { id } => set_status(ctx, &client, &id, "active").await,
         GeoipCmd::Disable { id } => set_status(ctx, &client, &id, "disabled").await,
-        GeoipCmd::Remove { id, yes } => {
+        GeoipCmd::Remove {
+            id,
+            yes,
+            confirm_lockout,
+        } => {
             ctx.confirm(&format!("Delete geoip rule {id}?"), yes)?;
-            let v = client.delete(&format!("/geoip/{id}")).await?;
+            let path = if confirm_lockout {
+                format!("/geoip/{id}?confirm_lockout=true")
+            } else {
+                format!("/geoip/{id}")
+            };
+            let v = client.delete(&path).await?;
             ctx.message(&v, &format!("Removed geoip rule {id}"))
+        }
+        GeoipCmd::Policy => {
+            let v = client.get("/geoip/policy").await?;
+            if ctx.format().is_structured() {
+                return ctx.raw(&v);
+            }
+            print_policy(ctx, crate::cli::output::item(&v));
+            Ok(())
+        }
+        GeoipCmd::Check { ip } => {
+            let v = client.get(&format!("/geoip/check/{ip}")).await?;
+            if ctx.format().is_structured() {
+                return ctx.raw(&v);
+            }
+            let r = crate::cli::output::item(&v);
+            ctx.io.println(&verdict_line(&ip, r));
+            Ok(())
+        }
+        GeoipCmd::ResetTraffic { yes } => {
+            ctx.confirm("Zero the geo-IP blocked-traffic counters?", yes)?;
+            let v = client.post("/geoip/traffic/reset", &json!({})).await?;
+            ctx.message(&v, "Geo-IP blocked-traffic counters reset")
         }
         GeoipCmd::Lookup { ip } => {
             let v = client.get(&format!("/geoip/lookup/{ip}")).await?;

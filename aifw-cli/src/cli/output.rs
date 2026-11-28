@@ -152,6 +152,22 @@ pub fn structured(v: &Value, format: Format) -> anyhow::Result<String> {
     })
 }
 
+/// Byte count for humans: `512 B`, `1.5 KB`, `3.2 GB`.
+pub fn human_bytes(b: u64) -> String {
+    const U: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +232,12 @@ mod tests {
         assert_eq!(structured(&v, Format::Yaml).unwrap(), "a: 1");
         assert_eq!(Format::parse("wide"), Some(Format::Wide));
         assert_eq!(Format::parse("xml"), None);
+    }
+
+    #[test]
+    fn human_bytes_units() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }
