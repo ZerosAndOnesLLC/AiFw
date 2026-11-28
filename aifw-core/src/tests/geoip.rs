@@ -755,7 +755,17 @@ async fn check_and_candidate_verdicts() {
     let lan_admin = Some("192.168.1.5".parse().unwrap());
     assert!(
         !engine
-            .check_candidate(rules, lan_admin)
+            .check_candidate(rules.clone(), lan_admin)
+            .await
+            .unwrap()
+            .locks_out
+    );
+    // An admin the current policy already blocks (outside the US
+    // allow-list, so reaching us some other way) isn't warned again.
+    let ru_admin = Some("5.0.0.1".parse().unwrap());
+    assert!(
+        !engine
+            .check_candidate(rules, ru_admin)
             .await
             .unwrap()
             .locks_out

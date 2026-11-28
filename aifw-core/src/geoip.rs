@@ -883,8 +883,10 @@ impl GeoIpEngine {
     }
 
     /// Evaluate a prospective rule set before it is saved: it must fit the
-    /// box's memory ceiling, and the caller learns whether `client` (the
-    /// address the request came from) would be cut off by it.
+    /// box's memory ceiling, and the caller learns whether the change would
+    /// newly cut off `client` (the address the request came from). A
+    /// client the current policy already blocks is evidently reaching the
+    /// box another way (LAN, VPN), so it isn't warned on every edit.
     pub async fn check_candidate(
         &self,
         rules: Vec<GeoIpRule>,
@@ -894,10 +896,14 @@ impl GeoIpEngine {
         geoip_policy::check_memory(plan.entry_count() as u64, crate::pf_tuning::physmem().await)?;
         let locks_out = match client {
             Some(ip) => {
-                let plan = plan.clone();
-                tokio::task::spawn_blocking(move || PlanMatcher::new(&plan).verdict(ip).blocked_in)
-                    .await
-                    .map_err(|e| AifwError::Other(format!("geo-ip verdict task failed: {e}")))?
+                let current = self.plan().await?;
+                let next = plan.clone();
+                tokio::task::spawn_blocking(move || {
+                    PlanMatcher::new(&next).verdict(ip).blocked_in
+                        && !PlanMatcher::new(&current).verdict(ip).blocked_in
+                })
+                .await
+                .map_err(|e| AifwError::Other(format!("geo-ip verdict task failed: {e}")))?
             }
             None => false,
         };

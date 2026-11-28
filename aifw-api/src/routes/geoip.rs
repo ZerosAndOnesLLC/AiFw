@@ -95,7 +95,7 @@ pub(crate) async fn guard_candidate(
             StatusCode::CONFLICT,
             format!(
                 "This change would block your own address {ip}{country} from reaching the firewall over the WAN. \
-                 Resend with confirm_lockout to apply it anyway."
+                 (To apply it anyway, set confirm_lockout; CLI: --confirm-lockout.)"
             ),
         ));
     }

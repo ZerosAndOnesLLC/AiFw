@@ -5,8 +5,11 @@ import { useAuth } from "@/context/AuthContext";
 import { useGeoip } from "@/hooks/useGeoip";
 import { FeedbackBanner } from "@/app/settings/components/FeedbackBanner";
 import { AddRuleCard } from "./components/AddRuleCard";
+import { BlockedTrafficCard } from "./components/BlockedTrafficCard";
 import { DatabaseCard } from "./components/DatabaseCard";
+import { LockoutDialog } from "./components/LockoutDialog";
 import { LookupCard } from "./components/LookupCard";
+import { PolicyCard } from "./components/PolicyCard";
 import { RulesTable } from "./components/RulesTable";
 
 export default function GeoIpPage() {
@@ -17,39 +20,59 @@ export default function GeoIpPage() {
   const active = g.rules.filter((r) => r.status === "active");
   const blocked = active.filter((r) => r.action === "block").length;
   const allowed = active.filter((r) => r.action === "allow").length;
-  const networks = active.reduce((sum, r) => sum + r.cidr_count, 0);
   const dbLoaded = g.database?.loaded ?? false;
+  const databaseCard = (
+    <DatabaseCard
+      db={g.database}
+      busy={g.busy}
+      canWrite={canWrite}
+      onSaveSettings={g.saveDatabaseSettings}
+      onRefresh={g.refresh}
+      onUpload={g.upload}
+    />
+  );
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold">Geo-IP Filtering</h1>
         <p className="text-sm text-[var(--text-muted)]">
-          Country-level block and allow rules, backed by MaxMind GeoLite2 data in pf tables.
+          Block countries, or allow only the ones you list. Checked on the WAN before the firewall rules, from MaxMind
+          GeoLite2 data.
         </p>
       </div>
 
       <FeedbackBanner feedback={g.feedback} />
 
+      {/* Without a database every rule matches nothing, so lead with it. */}
+      {!dbLoaded && databaseCard}
+
       <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <Card title="Countries blocked" value={blocked} color="red" subtitle="active block rules" />
-        <Card title="Countries allowed" value={allowed} color="green" subtitle="active allow rules" />
+        <Card
+          title="Allow-list"
+          value={allowed ? `${allowed} ${allowed === 1 ? "country" : "countries"}` : "off"}
+          color={allowed ? "green" : "blue"}
+          subtitle={allowed ? "all other countries dropped inbound" : "add an allow rule to turn it on"}
+        />
         <Card
           title="Networks in pf"
-          value={networks.toLocaleString()}
+          value={(g.policy?.entries ?? 0).toLocaleString()}
           color={dbLoaded ? "cyan" : "yellow"}
-          subtitle={dbLoaded ? "across active rules" : "no database loaded"}
+          subtitle={dbLoaded ? "aggregated, across all tables" : "no database loaded"}
         />
       </div>
 
-      <DatabaseCard
-        db={g.database}
-        busy={g.busy}
-        canWrite={canWrite}
-        onSaveSettings={g.saveDatabaseSettings}
-        onRefresh={g.refresh}
-        onUpload={g.upload}
-      />
+      <div className="grid grid-cols-1 xl:grid-cols-[3fr_2fr] gap-4">
+        <BlockedTrafficCard
+          policy={g.policy}
+          rate={g.rate}
+          canWrite={canWrite}
+          resetting={g.busy === "reset-traffic"}
+          onReset={g.resetCounters}
+        />
+        <PolicyCard policy={g.policy} />
+      </div>
 
       <RulesTable
         rules={g.rules}
@@ -62,9 +85,15 @@ export default function GeoIpPage() {
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <LookupCard dbLoaded={dbLoaded} onLookup={g.lookup} />
-        {canWrite && <AddRuleCard busy={g.busy === "add"} onAdd={g.addRule} />}
+        <LookupCard dbLoaded={dbLoaded} onCheck={g.check} />
+        {canWrite && <AddRuleCard busy={g.busy === "add"} allowlistActive={allowed > 0} onAdd={g.addRule} />}
       </div>
+
+      {dbLoaded && databaseCard}
+
+      {g.lockout && (
+        <LockoutDialog message={g.lockout.message} onConfirm={g.confirmLockout} onCancel={g.cancelLockout} />
+      )}
     </div>
   );
 }

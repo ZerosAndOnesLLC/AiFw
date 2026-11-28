@@ -4,7 +4,18 @@ import { useState } from "react";
 import { LoaderCircle, Pencil, Trash2 } from "lucide-react";
 import StatusBadge from "@/components/StatusBadge";
 import { Toggle } from "@/components/ui/Toggle";
-import { GeoIpAction, GeoIpRule, GeoIpStatus, RuleInput } from "@/lib/api/geoip";
+import { GeoIpAction, GeoIpDirection, GeoIpRule, GeoIpStatus, RuleInput } from "@/lib/api/geoip";
+import { DIRECTION_LABEL } from "./AddRuleCard";
+
+function ActionBadge({ rule }: { rule: GeoIpRule }) {
+  return rule.action === "allow" ? (
+    <span className="inline-flex items-center rounded border font-medium uppercase tracking-wider text-[10px] px-1.5 py-0.5 bg-green-500/20 text-green-400 border-green-500/30">
+      allow-list
+    </span>
+  ) : (
+    <StatusBadge status="block" />
+  );
+}
 
 const cellInput =
   "bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2 py-1 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]";
@@ -71,14 +82,30 @@ function EditRow({
           className={cellInput}
         >
           <option value="block">block</option>
-          <option value="allow">allow</option>
+          <option value="allow">allow-list</option>
         </select>
       </td>
       <td className="py-2 px-3">
+        {rule.action === "allow" ? (
+          <span className="text-xs text-[var(--text-muted)]">{DIRECTION_LABEL.in}</span>
+        ) : (
+          <select
+            aria-label="Direction"
+            value={rule.direction}
+            onChange={(e) => onSave({ direction: e.target.value as GeoIpDirection })}
+            className={cellInput}
+          >
+            <option value="in">{DIRECTION_LABEL.in}</option>
+            <option value="out">{DIRECTION_LABEL.out}</option>
+            <option value="both">{DIRECTION_LABEL.both}</option>
+          </select>
+        )}
+      </td>
+      <td className="py-2 px-3">
         <input
-          aria-label="Label"
+          aria-label="Note"
           value={label}
-          placeholder={`geoip-${rule.action}-${rule.country}`}
+          placeholder="note"
           onChange={(e) => setLabel(e.target.value)}
           onBlur={commitLabel}
           onKeyDown={keys(commitLabel)}
@@ -151,7 +178,7 @@ export function RulesTable({
         <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">Loading rules…</div>
       ) : rules.length === 0 ? (
         <div className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
-          No country rules yet. Add one below.
+          No countries listed yet — geo-IP isn&apos;t blocking anything. Add one below.
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -160,7 +187,8 @@ export function RulesTable({
               <tr className="border-b border-[var(--border)] text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">
                 <th className="text-left py-3 px-3">Country</th>
                 <th className="text-left py-3 px-3">Action</th>
-                <th className="text-left py-3 px-3">Label</th>
+                <th className="text-left py-3 px-3">Direction</th>
+                <th className="text-left py-3 px-3">Note</th>
                 <th className="text-right py-3 px-3">Networks</th>
                 <th className="text-left py-3 px-3">Status</th>
                 <th className="text-left py-3 px-3">Created</th>
@@ -189,10 +217,13 @@ export function RulesTable({
                     <>
                       <td className="py-2.5 px-3 font-mono text-xs font-bold">{rule.country}</td>
                       <td className="py-2.5 px-3">
-                        <StatusBadge status={rule.action} />
+                        <ActionBadge rule={rule} />
                       </td>
                       <td className="py-2.5 px-3 text-xs text-[var(--text-secondary)]">
-                        {rule.label ?? <span className="text-[var(--text-muted)]">geoip-{rule.action}-{rule.country}</span>}
+                        {DIRECTION_LABEL[rule.direction]}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-[var(--text-secondary)]">
+                        {rule.label ?? <span className="text-[var(--text-muted)]">—</span>}
                       </td>
                       <td
                         className="py-2.5 px-3 text-xs text-right text-[var(--text-secondary)]"
@@ -238,7 +269,14 @@ export function RulesTable({
                             <button
                               type="button"
                               onClick={() => {
-                                if (confirm(`Delete the ${rule.action} rule for ${rule.country}?`)) onDelete(rule);
+                                if (
+                                  confirm(
+                                    rule.action === "allow"
+                                      ? `Remove ${rule.country} from the allow-list?`
+                                      : `Stop blocking ${rule.country}?`,
+                                  )
+                                )
+                                  onDelete(rule);
                               }}
                               disabled={busy === rule.id}
                               className="p-1 text-[var(--text-muted)] hover:text-red-400 disabled:opacity-40"

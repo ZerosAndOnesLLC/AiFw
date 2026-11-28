@@ -1,18 +1,34 @@
 "use client";
 
 import { useState } from "react";
-import { GeoIpLookup } from "@/lib/api/geoip";
+import { GeoIpCheck } from "@/lib/api/geoip";
 import { inputCls, saveBtnCls } from "@/app/settings/components/sectionStyles";
 
+function Verdict({ blocked, label, reason }: { blocked: boolean; label: string; reason: string }) {
+  return (
+    <div
+      className={`flex items-center justify-between rounded border px-2.5 py-1.5 text-xs ${
+        blocked
+          ? "border-red-500/30 bg-red-500/10 text-red-300"
+          : "border-green-500/30 bg-green-500/10 text-green-300"
+      }`}
+    >
+      <span className="font-medium">{label}</span>
+      <span>{reason}</span>
+    </div>
+  );
+}
+
+/** Which country an address maps to, and what the current policy does with it. */
 export function LookupCard({
   dbLoaded,
-  onLookup,
+  onCheck,
 }: {
   dbLoaded: boolean;
-  onLookup: (ip: string) => Promise<GeoIpLookup>;
+  onCheck: (ip: string) => Promise<GeoIpCheck>;
 }) {
   const [ip, setIp] = useState("");
-  const [result, setResult] = useState<GeoIpLookup | null>(null);
+  const [result, setResult] = useState<GeoIpCheck | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -24,7 +40,7 @@ export function LookupCard({
     if (!q) return;
     setBusy(true);
     try {
-      setResult(await onLookup(q));
+      setResult(await onCheck(q));
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Lookup failed");
     } finally {
@@ -32,11 +48,12 @@ export function LookupCard({
     }
   };
 
+  const v = result?.verdict;
   return (
     <form onSubmit={run} className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4 space-y-3">
       <div>
-        <h3 className="text-sm font-medium">Look up an address</h3>
-        <p className="text-xs text-[var(--text-muted)]">Which country the loaded database maps an IP to.</p>
+        <h3 className="text-sm font-medium">Check an address</h3>
+        <p className="text-xs text-[var(--text-muted)]">Its country, and whether the current policy blocks it.</p>
       </div>
       <div className="flex gap-2">
         <input
@@ -47,14 +64,14 @@ export function LookupCard({
           className={inputCls}
         />
         <button type="submit" disabled={busy || !ip.trim()} className={saveBtnCls}>
-          {busy ? "…" : "Lookup"}
+          {busy ? "…" : "Check"}
         </button>
       </div>
       {error && (
         <div className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-md px-3 py-2">{error}</div>
       )}
-      {result && (
-        <div className="bg-[var(--bg-primary)] border border-[var(--border)] rounded-md p-3 text-sm space-y-1">
+      {result && v && (
+        <div className="bg-[var(--bg-primary)] border border-[var(--border)] rounded-md p-3 text-sm space-y-2">
           <div className="flex items-center justify-between">
             <span className="font-mono">{result.ip}</span>
             {result.country ? (
@@ -70,6 +87,12 @@ export function LookupCard({
               Network <span className="font-mono text-[var(--text-secondary)]">{result.network}</span>
             </div>
           )}
+          <Verdict
+            blocked={v.blocked_in}
+            label="Inbound"
+            reason={v.in_blocklist ? "blocked — country block" : v.outside_allowlist ? "blocked — not on the allow-list" : "allowed by geo-IP"}
+          />
+          <Verdict blocked={v.blocked_out} label="Outbound" reason={v.blocked_out ? "blocked" : "allowed by geo-IP"} />
           {!result.country && !dbLoaded && (
             <div className="text-xs text-amber-300">No database is loaded, so nothing can match.</div>
           )}

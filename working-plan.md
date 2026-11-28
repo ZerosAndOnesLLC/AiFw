@@ -162,13 +162,23 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
       `human_bytes` moved to `cli::output`.
 
 ## Phase 5 — UI (thorough UX pass)
-- [ ] `lib/api/geoip.ts` types, `useGeoIp` hook (#428 layering).
-- [ ] Add rule: Block / Allow-list choice with plain-language help;
+- [x] `lib/api/geoip.ts` types, `useGeoIp` hook (#428 layering).
+- [x] Add rule: Block / Allow-list choice with plain-language help;
       direction selector for Block (Inbound / Outbound / Both).
-- [ ] Policy summary card: mode, WAN interfaces, live blocked counters,
+- [x] Policy summary card: mode, WAN interfaces, live blocked counters,
       table capacity gauge, banner while allow-list mode is on.
-- [ ] Lockout confirmation dialog driven by the 409.
-- [ ] Lookup card shows the enforcement verdict, not just the country.
+- [x] Lockout confirmation dialog driven by the 409.
+- [x] Lookup card shows the enforcement verdict, not just the country.
+- [x] Blocked-traffic card (Mack): inbound / outbound packets + bytes,
+      live rate from 10 s polls, since + reset. Policy card: mode, WAN
+      interfaces, per-table networks, capacity bar, warnings.
+- [x] Verified in a browser (headless Chrome over CDP, real GeoLite2
+      release, 1,078,612 networks): US allow-list + RU/KP/CN blocks apply
+      in ~0.4 s (debug build); check verdicts; lockout dialog as an
+      8.8.8.8 client (trusted-proxy XFF) and "Apply anyway".
+- [x] Lockout guard refined: only warns when a change *newly* blocks the
+      caller (an admin already outside the policy reaches the box another
+      way, so every edit would otherwise prompt).
 
 ## Phase 6 — Verification, docs, PR
 - [ ] Dev VM: deploy branch; extend the t11/t12 pf harness to cover a
