@@ -29,6 +29,7 @@ mod tests {
                 age_secs: 1,
                 iface: None,
                 rtable: None,
+                direction: None,
             })
             .collect()
     }
@@ -50,6 +51,7 @@ mod tests {
                 age_secs: 1,
                 iface: None,
                 rtable: None,
+                direction: None,
             })
             .collect()
     }
@@ -71,6 +73,7 @@ mod tests {
                 age_secs: 2,
                 iface: None,
                 rtable: None,
+                direction: None,
             })
             .collect()
     }
@@ -92,6 +95,7 @@ mod tests {
                 age_secs: 60,
                 iface: None,
                 rtable: None, // regular interval
+                direction: None,
             })
             .collect()
     }
@@ -113,6 +117,7 @@ mod tests {
                 age_secs: 1,
                 iface: None,
                 rtable: None,
+                direction: None,
             })
             .collect()
     }
@@ -226,6 +231,7 @@ mod tests {
                 age_secs: 300,
                 iface: None,
                 rtable: None,
+                direction: None,
             })
             .collect();
 

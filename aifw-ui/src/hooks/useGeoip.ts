@@ -13,6 +13,7 @@ import {
   checkIp,
   createRule,
   deleteRule,
+  dismissNotice,
   getDatabase,
   getPolicy,
   listRules,
@@ -213,6 +214,15 @@ export function useGeoip() {
     [run],
   );
 
+  const dismissPolicyNotice = useCallback(
+    () =>
+      run("notice", async () => {
+        await dismissNotice();
+        return "";
+      }),
+    [run],
+  );
+
   const saveDatabaseSettings = useCallback(
     (patch: { license_key?: string | null; account_id?: string | null; update_interval_hours?: number }) =>
       run("db-settings", async () => {
@@ -259,6 +269,7 @@ export function useGeoip() {
     removeRule,
     check,
     resetCounters,
+    dismissPolicyNotice,
     confirmLockout,
     cancelLockout,
     saveDatabaseSettings,

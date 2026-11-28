@@ -243,6 +243,12 @@ fn print_policy(ctx: &mut Ctx, p: &Value) {
             ));
         }
     }
+    if let Some(why) = p["allowlist_suspended"].as_str() {
+        ctx.io.println(&format!("Warning: {why}"));
+    }
+    if let Some(n) = p["notice"].as_str() {
+        ctx.io.println(&format!("Notice: {n}"));
+    }
     if let Some(e) = p["empty_countries"].as_array().filter(|a| !a.is_empty()) {
         let list: Vec<&str> = e.iter().filter_map(Value::as_str).collect();
         ctx.io.println(&format!(

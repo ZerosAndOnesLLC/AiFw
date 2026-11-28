@@ -785,7 +785,7 @@ pub(crate) async fn build_current_config(state: &AppState) -> Result<FirewallCon
                 id: g.id.to_string(),
                 country: g.country.0.clone(),
                 action: g.action,
-                direction: g.direction,
+                direction: Some(g.direction),
                 label: g.label.clone(),
                 status: g.status,
             })
@@ -2080,10 +2080,21 @@ pub(crate) async fn apply_firewall_config_mode(
         }
     }
 
+    // Pre-#735 backups: `allow` was a no-op then and is an allow-list now,
+    // so those entries come back disabled (with a notice) rather than
+    // silently dropping inbound traffic from every other country. One rule
+    // per country: later duplicates (allowed before #735) are skipped.
+    let mut seen_countries: Vec<String> = Vec::new();
+    let mut disabled_allow: Vec<String> = Vec::new();
     for gc in &config.geoip {
         let Ok(country) = CountryCode::new(&gc.country) else {
             continue;
         };
+        if seen_countries.contains(&country.0) {
+            tracing::warn!(country = %country, "config restore: skipping duplicate geo-ip rule");
+            continue;
+        }
+        seen_countries.push(country.0.clone());
         let id = uuid::Uuid::parse_str(&gc.id).unwrap_or_else(|_| uuid::Uuid::new_v4());
         let mut rule = GeoIpRule::new(country, gc.action);
         rule.id = id;
@@ -2091,15 +2102,28 @@ pub(crate) async fn apply_firewall_config_mode(
         // fail a restore over a field the policy ignores anyway.
         rule.direction = match gc.action {
             aifw_common::GeoIpAction::Allow => aifw_common::GeoIpDirection::In,
-            aifw_common::GeoIpAction::Block => gc.direction,
+            aifw_common::GeoIpAction::Block => gc.direction.unwrap_or_default(),
         };
         rule.label = gc.label.clone();
         rule.status = gc.status;
+        if gc.direction.is_none()
+            && gc.action == aifw_common::GeoIpAction::Allow
+            && rule.status == aifw_common::GeoIpRuleStatus::Active
+        {
+            rule.status = aifw_common::GeoIpRuleStatus::Disabled;
+            disabled_allow.push(rule.country.0.clone());
+        }
         let country = rule.country.0.clone();
         aifw_core::geoip::GeoIpEngine::insert_rule_on(&mut *tx, &rule)
             .await
             .map_err(|e| apply_fail(&format!("geo-ip rule {country} restore"), e))?;
         *inserted.entry("geoip_rules").or_default() += 1;
+    }
+    if !disabled_allow.is_empty() {
+        let notice = aifw_core::geoip::legacy_allow_notice(&disabled_allow, "the restore");
+        aifw_core::geoip::GeoIpEngine::set_notice_on(&mut *tx, &notice)
+            .await
+            .map_err(|e| apply_fail("geo-ip notice", e))?;
     }
 
     for wg in &config.vpn.wireguard {

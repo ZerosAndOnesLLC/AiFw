@@ -167,6 +167,8 @@ struct AppliedState {
 const MAX_STATE_KILL_PAIRS: usize = 1000;
 /// geoip_config key holding the persisted traffic counters.
 const CFG_COUNTERS: &str = "traffic_counters";
+/// geoip_config key holding a migration notice for the operator.
+const CFG_NOTICE: &str = "notice";
 
 impl GeoIpEngine {
     /// Build a geo-IP engine over the shared pool and pf backend, targeting
@@ -206,15 +208,6 @@ impl GeoIpEngine {
         .execute(&self.pool)
         .await?;
 
-        // #735: block direction; rows written before it were inbound-only.
-        crate::schema::add_column_if_missing(
-            &self.pool,
-            "geoip_rules",
-            "direction",
-            "TEXT NOT NULL DEFAULT 'in'",
-        )
-        .await?;
-
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS geoip_config (
@@ -226,7 +219,88 @@ impl GeoIpEngine {
         .execute(&self.pool)
         .await?;
 
+        // #735: block direction; rows written before it were inbound-only.
+        let upgraded = crate::schema::add_column_if_missing(
+            &self.pool,
+            "geoip_rules",
+            "direction",
+            "TEXT NOT NULL DEFAULT 'in'",
+        )
+        .await?;
+        if upgraded {
+            self.disable_legacy_allow_rules().await?;
+        }
+
+        // One rule per country. Enforced by a unique index where the data
+        // allows it; a database that already holds duplicates (allowed
+        // before #735) keeps them and is told so, rather than losing rows.
+        let (dups,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM (SELECT country FROM geoip_rules GROUP BY country HAVING COUNT(*) > 1)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if dups == 0 {
+            sqlx::query(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_geoip_rules_country ON geoip_rules(country)",
+            )
+            .execute(&self.pool)
+            .await?;
+        } else {
+            tracing::warn!(
+                countries = dups,
+                "geo-ip: some countries have more than one rule (from before #735); delete the extras so each country has one"
+            );
+        }
+
         Ok(())
+    }
+
+    /// Before #735 an `allow` rule was a `pass` hooked after the filter
+    /// rules, so it never did anything. Now it means allow-list mode, which
+    /// drops inbound WAN traffic from every other country. Turning that on
+    /// silently at upgrade could cut off remote admins and VPN peers, so
+    /// existing allow rules are disabled and a notice explains why; the
+    /// operator re-enables them on purpose (with the lockout check).
+    async fn disable_legacy_allow_rules(&self) -> Result<()> {
+        let countries: Vec<String> = sqlx::query_scalar(
+            "SELECT country FROM geoip_rules WHERE action = 'allow' AND status = 'active' ORDER BY country",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if countries.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE geoip_rules SET status = 'disabled', updated_at = ?1 WHERE action = 'allow' AND status = 'active'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        tracing::warn!(countries = ?countries, "geo-ip: disabled pre-#735 allow rules (allow-list semantics changed)");
+        Self::set_notice_on(&self.pool, &legacy_allow_notice(&countries, "the upgrade")).await
+    }
+
+    /// Store the operator notice inside a caller's transaction (restore).
+    pub async fn set_notice_on<'e, E>(exec: E, notice: &str) -> Result<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
+        sqlx::query("INSERT OR REPLACE INTO geoip_config (key, value) VALUES (?1, ?2)")
+            .bind(CFG_NOTICE)
+            .bind(notice)
+            .execute(exec)
+            .await?;
+        Ok(())
+    }
+
+    /// Operator-facing notice from a migration, if any.
+    pub async fn notice(&self) -> Result<Option<String>> {
+        self.config_get(CFG_NOTICE).await
+    }
+
+    /// Dismiss the migration notice.
+    pub async fn clear_notice(&self) -> Result<()> {
+        self.config_set(CFG_NOTICE, None).await
     }
 
     // --- Rule CRUD ---
@@ -265,7 +339,8 @@ impl GeoIpEngine {
         .bind(rule.created_at.to_rfc3339())
         .bind(rule.updated_at.to_rfc3339())
         .execute(exec)
-        .await?;
+        .await
+        .map_err(|e| unique_country(e, &rule.country))?;
         Ok(())
     }
 
@@ -330,7 +405,12 @@ impl GeoIpEngine {
     /// Update a geo-IP rule row. Fails with `NotFound` for an unknown id
     pub async fn update(&self, rule: &GeoIpRule) -> Result<()> {
         Self::validate(rule)?;
-        Self::check_conflicts(rule, &self.list().await?)?;
+        // Only a change of country can create a conflict; an edit of a
+        // rule that already shares its country (pre-#735 data) must still
+        // work, or the operator couldn't even disable it.
+        if self.get(rule.id).await?.country != rule.country {
+            Self::check_conflicts(rule, &self.list().await?)?;
+        }
         let result = sqlx::query(
             r#"UPDATE geoip_rules SET country = ?2, action = ?3, direction = ?4, label = ?5, status = ?6, updated_at = ?7 WHERE id = ?1"#,
         )
@@ -345,7 +425,8 @@ impl GeoIpEngine {
         })
         .bind(chrono::Utc::now().to_rfc3339())
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| unique_country(e, &rule.country))?;
         if result.rows_affected() == 0 {
             return Err(AifwError::NotFound(format!(
                 "geo-ip rule {} not found",
@@ -910,6 +991,62 @@ impl GeoIpEngine {
         Ok(CandidateCheck { plan, locks_out })
     }
 
+    /// Create a rule on behalf of an API caller: validation, the
+    /// one-rule-per-country check, the memory ceiling and the lockout
+    /// guard, then the insert. `Conflict` when the change would newly block
+    /// the caller and they haven't confirmed.
+    pub async fn add_guarded(&self, rule: GeoIpRule, by: Requester) -> Result<GeoIpRule> {
+        Self::validate(&rule)?;
+        let mut rules = self.list().await?;
+        Self::check_conflicts(&rule, &rules)?;
+        rules.push(rule.clone());
+        self.guard(rules, by).await?;
+        self.add(rule).await
+    }
+
+    /// Update a rule on behalf of an API caller (see [`Self::add_guarded`]).
+    pub async fn update_guarded(&self, rule: &GeoIpRule, by: Requester) -> Result<()> {
+        Self::validate(rule)?;
+        let mut rules = self.list().await?;
+        rules.retain(|r| r.id != rule.id);
+        rules.push(rule.clone());
+        self.guard(rules, by).await?;
+        self.update(rule).await
+    }
+
+    /// Delete a rule on behalf of an API caller: removing one country from
+    /// an allow-list can cut off an admin there.
+    pub async fn delete_guarded(&self, id: Uuid, by: Requester) -> Result<()> {
+        let mut rules = self.list().await?;
+        if !rules.iter().any(|r| r.id == id) {
+            return Err(AifwError::NotFound(format!("geo-ip rule {id} not found")));
+        }
+        rules.retain(|r| r.id != id);
+        self.guard(rules, by).await?;
+        self.delete(id).await
+    }
+
+    async fn guard(&self, rules: Vec<GeoIpRule>, by: Requester) -> Result<()> {
+        let check = self.check_candidate(rules, by.client).await?;
+        if check.locks_out && !by.confirm_lockout {
+            let ip = by.client.map(|i| i.to_string()).unwrap_or_default();
+            let country = match by.client {
+                Some(i) => self
+                    .lookup(i)
+                    .await
+                    .country
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            return Err(AifwError::Conflict(format!(
+                "This change would block your own address {ip}{country} from reaching the firewall over the WAN. \
+                 (To apply it anyway, set confirm_lockout; CLI: --confirm-lockout.)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Apply the compiled policy to pf.
     ///
     /// Order matters: a rule must never be live over a table that doesn't
@@ -972,6 +1109,7 @@ impl GeoIpEngine {
                     .await
                     .map_err(pf_err)?;
             }
+            self.bank_after_reload().await;
             applied.anchor_rules = Some(pf_rules.clone());
         }
 
@@ -997,6 +1135,9 @@ impl GeoIpEngine {
             self.kill_covered_states(&plan).await;
         }
 
+        if let Some(why) = &plan.allowlist_suspended {
+            tracing::warn!("geo-ip: {why}");
+        }
         if !plan.empty_countries.is_empty() {
             tracing::warn!(
                 countries = ?plan.empty_countries,
@@ -1032,9 +1173,8 @@ impl GeoIpEngine {
 
     /// pf only evaluates rules for packets that don't match a state, so a
     /// connection opened before a country was blocked would live on. Kill
-    /// the states the new tables cover: sources in the inbound block table
-    /// (or outside the allow-list) on a WAN interface, and destinations in
-    /// the outbound block table. Best effort: failures are logged.
+    /// exactly the states the new rules would have refused (see
+    /// [`state_is_covered`]). Best effort: failures are logged.
     async fn kill_covered_states(&self, plan: &GeoIpPlan) {
         let states = match self.pf.get_states().await {
             Ok(s) => s,
@@ -1048,14 +1188,7 @@ impl GeoIpEngine {
             let m = PlanMatcher::new(&plan);
             let mut pairs = std::collections::BTreeSet::new();
             for st in &states {
-                let on_wan = plan.wan_ifaces.is_empty()
-                    || st
-                        .iface
-                        .as_ref()
-                        .is_none_or(|i| plan.wan_ifaces.contains(i));
-                let inbound = on_wan && m.verdict(st.src_addr).blocked_in;
-                let outbound = m.verdict(st.dst_addr).blocked_out;
-                if inbound || outbound {
+                if state_is_covered(st, &plan.wan_ifaces, &m) {
                     pairs.insert((st.src_addr, st.dst_addr));
                 }
             }
@@ -1118,6 +1251,8 @@ impl GeoIpEngine {
             memory_bytes: entries * geoip_policy::TABLE_ENTRY_BYTES,
             empty_countries: plan.empty_countries.iter().map(|c| c.0.clone()).collect(),
             unlocated_rows: self.index.load().unlocated,
+            allowlist_suspended: plan.allowlist_suspended.clone(),
+            notice: self.notice().await?,
             traffic,
         })
     }
@@ -1159,7 +1294,7 @@ impl GeoIpEngine {
     pub async fn reset_traffic(&self) -> Result<GeoIpTraffic> {
         let live = self.live_counters().await;
         let mut c = TrafficCounters {
-            since: Some(Utc::now()),
+            since: Some(time::OffsetDateTime::now_utc()),
             ..Default::default()
         };
         for (label, (p, b)) in live {
@@ -1186,7 +1321,7 @@ impl GeoIpEngine {
         }
         let c = guard.get_or_insert_with(TrafficCounters::default);
         if c.since.is_none() {
-            c.since = Some(Utc::now());
+            c.since = Some(time::OffsetDateTime::now_utc());
         }
         for label in geoip_policy::RULE_LABELS {
             let now = live.get(*label).copied().unwrap_or((0, 0));
@@ -1200,6 +1335,23 @@ impl GeoIpEngine {
             e.last_live = now;
         }
         c.clone()
+    }
+
+    /// pf just reloaded the anchor, which zeroed its label counters: bank
+    /// what the fold right before the reload saw and start the next
+    /// generation from zero. Doing this here, rather than waiting for a
+    /// later fold to notice a drop, keeps a busy reload (more packets than
+    /// the old value before the next poll) from losing a generation.
+    async fn bank_after_reload(&self) {
+        let mut guard = self.counters.lock().await;
+        if let Some(c) = guard.as_mut() {
+            for e in c.labels.values_mut() {
+                e.base.0 += e.last_live.0.saturating_sub(e.offset.0);
+                e.base.1 += e.last_live.1.saturating_sub(e.offset.1);
+                e.last_live = (0, 0);
+                e.offset = (0, 0);
+            }
+        }
     }
 
     /// Checkpoint the in-memory counters to the database so totals survive
@@ -1302,8 +1454,13 @@ fn build_index(blocks: &[&str], locations_csv: &str) -> GeoIpIndex {
     for csv in blocks {
         let rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
         let mut placed = 0usize;
-        for (ip, prefix, geoname_id) in aifw_common::geoip::geolite2_blocks(csv) {
-            if let Some(&cc) = locations.get(&geoname_id) {
+        for (ip, prefix, geoname_id, registered) in aifw_common::geoip::geolite2_blocks(csv) {
+            // Located first; a location that isn't a country (continent
+            // level) falls back to the registered country.
+            let cc = locations
+                .get(&geoname_id)
+                .or_else(|| registered.and_then(|r| locations.get(&r)));
+            if let Some(&cc) = cc {
                 by_cc.entry(cc).or_default().push((ip, prefix));
                 placed += 1;
             }
@@ -1401,6 +1558,25 @@ fn build_ip_network(addr: IpAddr, prefix: u8) -> Option<IpNetwork> {
     }
 }
 
+/// Notice for allow rules disabled because they predate #735 (`when`:
+/// "the upgrade", "the restore").
+pub fn legacy_allow_notice(countries: &[String], when: &str) -> String {
+    format!(
+        "Allow rules for {} were disabled during {when}: \"allow\" now means an inbound allow-list that drops \
+         every other country. Re-enable them if that is what you want.",
+        countries.join(", ")
+    )
+}
+
+/// Who is changing the rules, for the lockout guard.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Requester {
+    /// Address the request came from (`None`: unknown, no guard)
+    pub client: Option<IpAddr>,
+    /// The caller accepted that the change blocks their own address
+    pub confirm_lockout: bool,
+}
+
 /// Outcome of [`GeoIpEngine::check_candidate`].
 #[derive(Debug, Clone)]
 pub struct CandidateCheck {
@@ -1447,7 +1623,8 @@ pub struct GeoIpTraffic {
     /// Per rule
     pub by_rule: Vec<GeoIpRuleTraffic>,
     /// When counting started (last reset)
-    pub since: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub since: Option<time::OffsetDateTime>,
 }
 
 /// `GET /geoip/policy`: what the compiled policy is doing.
@@ -1471,6 +1648,10 @@ pub struct GeoIpPolicyStatus {
     pub empty_countries: Vec<String>,
     /// Database rows skipped because no country could be assigned
     pub unlocated_rows: usize,
+    /// Why allow rules exist but allow-list mode isn't enforced
+    pub allowlist_suspended: Option<String>,
+    /// One-time operator notice (e.g. allow rules disabled at upgrade)
+    pub notice: Option<String>,
     /// Blocked traffic
     pub traffic: GeoIpTraffic,
 }
@@ -1501,7 +1682,8 @@ pub struct LabelCounter {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficCounters {
     /// When counting started
-    pub since: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub since: Option<time::OffsetDateTime>,
     labels: HashMap<String, LabelCounter>,
 }
 
@@ -1516,6 +1698,46 @@ impl TrafficCounters {
             }
         }
         t
+    }
+}
+
+/// Whether the policy's rules would have refused the packet that created
+/// `st`, mirroring the rules themselves:
+/// - inbound (`block … in on <wan> from <t>`): a state created by an
+///   inbound packet on a WAN interface whose source is blocked. The
+///   interface must be known — a LAN client's own connection is also an
+///   inbound state (on the LAN side), so with floating states (no
+///   interface) inbound sweeps are skipped rather than guessed;
+/// - outbound (`block … out on <wan> to <t>`): a state created by an
+///   outbound packet whose destination is blocked, on a WAN interface or
+///   floating.
+///
+/// With no WAN known the block rules apply on every interface, so any
+/// known interface counts.
+fn state_is_covered(st: &aifw_pf::PfState, wan: &[String], m: &PlanMatcher) -> bool {
+    use aifw_pf::StateDirection;
+    let on_wan = |iface: &Option<String>| match iface {
+        Some(i) => wan.is_empty() || wan.contains(i),
+        None => false,
+    };
+    match st.direction {
+        Some(StateDirection::In) => on_wan(&st.iface) && m.verdict(st.src_addr).blocked_in,
+        Some(StateDirection::Out) => {
+            (st.iface.is_none() || on_wan(&st.iface)) && m.verdict(st.dst_addr).blocked_out
+        }
+        None => false,
+    }
+}
+
+/// The unique country index refused a write: a concurrent request created
+/// a rule for the same country between the check and the insert.
+fn unique_country(e: sqlx::Error, country: &CountryCode) -> AifwError {
+    if e.to_string().contains("UNIQUE constraint failed") {
+        AifwError::Validation(format!(
+            "{country} already has a geo-ip rule; edit that rule instead"
+        ))
+    } else {
+        e.into()
     }
 }
 

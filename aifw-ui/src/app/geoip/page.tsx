@@ -20,6 +20,7 @@ export default function GeoIpPage() {
   const active = g.rules.filter((r) => r.status === "active");
   const blocked = active.filter((r) => r.action === "block").length;
   const allowed = active.filter((r) => r.action === "allow").length;
+  const allowSuspended = Boolean(g.policy?.allowlist_suspended);
   const dbLoaded = g.database?.loaded ?? false;
   const databaseCard = (
     <DatabaseCard
@@ -52,8 +53,14 @@ export default function GeoIpPage() {
         <Card
           title="Allow-list"
           value={allowed ? `${allowed} ${allowed === 1 ? "country" : "countries"}` : "off"}
-          color={allowed ? "green" : "blue"}
-          subtitle={allowed ? "all other countries dropped inbound" : "add an allow rule to turn it on"}
+          color={allowed ? (allowSuspended ? "yellow" : "green") : "blue"}
+          subtitle={
+            !allowed
+              ? "add an allow rule to turn it on"
+              : allowSuspended
+                ? "not enforced — see the policy card"
+                : "all other countries dropped inbound"
+          }
         />
         <Card
           title="Networks in pf"
@@ -71,7 +78,7 @@ export default function GeoIpPage() {
           resetting={g.busy === "reset-traffic"}
           onReset={g.resetCounters}
         />
-        <PolicyCard policy={g.policy} />
+        <PolicyCard policy={g.policy} canWrite={canWrite} onDismissNotice={g.dismissPolicyNotice} />
       </div>
 
       <RulesTable

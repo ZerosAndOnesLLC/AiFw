@@ -319,30 +319,34 @@ fn range_to_cidrs(mut start: u128, end: u128, width: u32, out: &mut Vec<(IpAddr,
 
 /// Iterate a GeoLite2 Country CSV blocks file without collecting it.
 /// Expected format: network,geoname_id,registered_country_geoname_id,...
-/// Yields (network_ip, prefix, geoname_id). When `geoname_id` is empty
-/// (anycast and other unlocated ranges) the registered country is used
-/// instead, so allow-list mode doesn't drop ranges merely because MaxMind
-/// couldn't place them (#735). The header, malformed rows and rows with
-/// neither id are skipped. The real release is ~1M rows, so this
-/// allocates nothing per row.
-pub fn geolite2_blocks(content: &str) -> impl Iterator<Item = (IpAddr, u8, u32)> + '_ {
+/// Yields `(network_ip, prefix, geoname_id, registered_id)`: `geoname_id`
+/// is where MaxMind locates the network, or the registered country when it
+/// couldn't place it; `registered_id` is the registered country as a second
+/// choice for callers whose location lookup doesn't resolve to a country
+/// (a continent-level location). Without the fallbacks allow-list mode
+/// would drop ranges merely because MaxMind couldn't place them (#735).
+/// The header, malformed rows and rows with neither id are skipped. The
+/// real release is ~1M rows, so this allocates nothing per row.
+pub fn geolite2_blocks(content: &str) -> impl Iterator<Item = (IpAddr, u8, u32, Option<u32>)> + '_ {
     content.lines().skip(1).filter_map(|line| {
         let mut fields = line.split(',');
         let network = fields.next()?.trim();
-        let located = fields.next()?.trim();
-        let geoname_id: u32 = if located.is_empty() {
-            fields.next()?.trim().parse().ok()?
-        } else {
-            located.parse().ok()?
-        };
+        let located: Option<u32> = fields.next()?.trim().parse().ok();
+        let registered: Option<u32> = fields.next().and_then(|f| f.trim().parse().ok());
+        let geoname_id = located.or(registered)?;
         let (ip, prefix) = network.split_once('/')?;
-        Some((ip.parse().ok()?, prefix.parse().ok()?, geoname_id))
+        Some((
+            ip.parse().ok()?,
+            prefix.parse().ok()?,
+            geoname_id,
+            registered.filter(|r| *r != geoname_id),
+        ))
     })
 }
 
 /// Parse a GeoLite2 Country CSV blocks file into a Vec (see
 /// [`geolite2_blocks`] to stream it instead).
-pub fn parse_geolite2_blocks_csv(content: &str) -> Vec<(IpAddr, u8, u32)> {
+pub fn parse_geolite2_blocks_csv(content: &str) -> Vec<(IpAddr, u8, u32, Option<u32>)> {
     geolite2_blocks(content).collect()
 }
 

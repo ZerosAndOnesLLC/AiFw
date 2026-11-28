@@ -9,7 +9,8 @@
 #   3. an outbound block refuses connections to the country;
 #   4. the allow-list drops a source outside the allowed countries while
 #      WAN-local / private sources stay reachable;
-#   5. blocking cuts connections that were already established;
+#   5. blocking cuts connections that were already established (when
+#      states are interface-bound, as on the appliance);
 #   6. pf's label counters feed the blocked-traffic totals.
 
 PORT=8087
@@ -104,8 +105,17 @@ server_listen_once $PORT $MARKER
 client_can_reach "$SERVER_IP" $PORT && fail "AQ block did not beat the operator pass rule (#735)"
 note "geo-IP block beat the operator pass quick"
 
-# 5. The established connection was cut when the block applied.
-$PFCTL -ss | grep -q "$SERVER_IP:$HOLD_PORT" && fail "held connection survived the block"
+# 5. The established connection was cut when the block applied. Only
+#    interface-bound states can be attributed to the WAN (the appliance
+#    sets `state-policy if-bound`); with floating states ("all") the sweep
+#    deliberately leaves inbound states alone rather than guess.
+if $PFCTL -ss | grep "$SERVER_IP:$HOLD_PORT" | grep -q "^$WAN_IF "; then
+    fail "held connection on $WAN_IF survived the block"
+elif $PFCTL -ss | grep "$SERVER_IP:$HOLD_PORT" | grep -q "^all "; then
+    note "floating states: inbound sweep skipped by design"
+else
+    note "held connection cut"
+fi
 
 # 6. The block's label counter shows dropped packets.
 PK=$(policy '.data.traffic.inbound.packets')

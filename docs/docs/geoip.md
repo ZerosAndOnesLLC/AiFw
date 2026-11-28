@@ -34,6 +34,10 @@ Geo-IP blocks traffic by country, using MaxMind's free **GeoLite2** data. It is 
 
 A country can have one rule. Existing connections from a country are cut when it is blocked.
 
+The allow-list is only enforced when it can be trusted: every allowed country must have networks in the loaded database, and an interface must have the WAN role. Otherwise it is suspended (blocks still apply) and the page says why — enforcing it with a missing database would drop the whole WAN, and without a WAN role it would cut off LAN and VPN hosts with public addresses.
+
+**Upgrading.** Before #735 an `allow` rule never took effect. Since it now turns on allow-list mode, existing allow rules are disabled at upgrade (and when restoring an older backup), with a notice on the page; re-enable them if an allow-list is what you want. Countries that had more than one rule keep them, and those rules stay editable, but new duplicates are refused.
+
 ## The database comes first
 
 A rule is only as good as the networks behind it. Until a GeoLite2 release is loaded, every country table is empty and the Geo-IP page says so. Two ways to load one, both under **Firewall → Geo-IP → GeoLite2 database**:
@@ -117,6 +121,7 @@ Commands that would block your own address fail with the API's explanation; add 
 | `GET` | `/api/v1/geoip/policy` | Mode, WAN interfaces, tables, pf capacity, blocked traffic in/out |
 | `GET` | `/api/v1/geoip/check/{ip}` | Country plus the policy's verdict |
 | `POST` | `/api/v1/geoip/traffic/reset` | Zero the blocked-traffic totals |
+| `DELETE` | `/api/v1/geoip/notice` | Dismiss the upgrade/restore notice |
 | `GET` | `/api/v1/geoip/lookup/{ip}` | Resolve an IP to its country code |
 | `GET` | `/api/v1/geoip/database` | Database status: loaded counts, source, schedule, last error |
 | `PUT` | `/api/v1/geoip/database` | `{ "license_key": "…" \| null, "account_id": "123456" \| null, "update_interval_hours": 168 }` |
@@ -147,11 +152,11 @@ One table per direction means a new connection costs a single table lookup no ma
 
 **Evaluation order.** `aifw-geoip` is hooked into `pf.conf` right after the plugin anchor and ahead of multi-WAN policy routing and the main rule set (`aifw`). Every AiFw anchor decides packets with `quick` rules and the main rule set ends in a catch-all block, so an anchor hooked after it never sees traffic; a geo-IP block therefore wins over any port you have opened. Appliances installed before #735 hooked the anchor after `aifw`, where it never matched; the API reorders the hooks in `pf.conf.aifw` on startup.
 
-**Applying.** Tables are filled before the anchor loads and emptied only after it, so an allow-list rule is never live over an empty table (which would drop all inbound WAN traffic); a failure leaves the previous rules in force. Unchanged tables are not pushed again. States that a new block covers are killed (`pfctl -k src -k dst`, at most 1000 pairs per apply).
+**Applying.** Tables are filled before the anchor loads and emptied only after it, so an allow-list rule is never live over an empty table (which would drop all inbound WAN traffic); a failure leaves the previous rules in force. Unchanged tables are not pushed again. States that a new rule would have refused are killed (`pfctl -k src -k dst`, at most 1000 pairs per apply): states created inbound on a WAN interface from a blocked source, and states created outbound to a blocked destination. A LAN client's own connection is never cut by an inbound rule, and with floating states (no interface recorded) inbound states are left alone rather than guessed at — the appliance binds states to interfaces.
 
 **Capacity.** pf's `table-entries` limit (200k by default) is shared with threat feeds and aliases. A US-only allow-list alone is about 262k networks, so AiFw raises the limit in `pf.conf.aifw` when a policy needs it, keeping 200k of headroom for other tables. Policies whose tables would take more than an eighth of physical memory are refused.
 
-**Blocked traffic.** The totals come from pf's per-rule label counters (`pfctl -a aifw-geoip -sl`). pf zeroes those whenever the anchor reloads or pf restarts, so the API banks them: it keeps running totals in memory and checkpoints them to the database once a minute.
+**Blocked traffic.** The totals come from pf's per-rule label counters (`pfctl -a aifw-geoip -sl`). pf zeroes those whenever the anchor reloads or pf restarts, so the API banks them — right before and after every reload it performs — keeps running totals in memory, and checkpoints them to the database once a minute.
 
 The `freebsd/tests/t12-geoip.sh` harness test proves the path on a real kernel: a geo-IP block beating an operator `pass quick`, outbound blocks, the allow-list and its WAN-local exemption, cut connections and the counters.
 

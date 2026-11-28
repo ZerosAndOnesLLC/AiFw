@@ -200,3 +200,22 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
 - [x] README, docs (geoip page), CLAUDE.md anchor-ordering note; `cargo
       test`, `npm run lint`, `npm run build`.
 - [x] Open the PR referencing #735 — PR #738.
+
+## Review fixes (PR #738 review, 2026-11-28)
+- [x] Pre-#735 `allow` rules disabled at upgrade and on restore of an
+      older backup (they were no-ops; now they'd be an allow-list), with
+      an operator notice (`DELETE /geoip/notice` dismisses).
+- [x] Allow-list suspended (fails open, blocks still apply) when an
+      allowed country has no networks or no WAN interface is known.
+- [x] Counters banked right after every anchor reload (busy reload lost
+      a generation).
+- [x] State sweep honours state direction + known WAN interface
+      (`PfState.direction`); floating inbound states are left alone.
+- [x] Continent-level GeoLite2 locations fall back to the registered
+      country.
+- [x] Unique index on `geoip_rules(country)` (race-safe) where the data
+      allows; pre-existing duplicates stay editable; restore skips dups.
+- [x] Lockout/candidate checks moved into the engine (`*_guarded`);
+      handlers map with the shared `routes::engine_error_body`
+      (`AifwError::Conflict` → 409).
+- [x] New timestamps use `time`, not chrono.

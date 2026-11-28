@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, ShieldCheck, ShieldOff } from "lucide-react";
+import { AlertTriangle, Info, ShieldCheck, ShieldOff, X } from "lucide-react";
 import { GeoIpMode, GeoIpPolicy } from "@/lib/api/geoip";
 import { fmtBytes } from "@/lib/api/vpn";
 
@@ -34,7 +34,15 @@ const TABLE_LABEL: Record<string, string> = {
 };
 
 /** What the rules add up to: mode, where it applies, and pf table capacity. */
-export function PolicyCard({ policy }: { policy: GeoIpPolicy | null }) {
+export function PolicyCard({
+  policy,
+  canWrite,
+  onDismissNotice,
+}: {
+  policy: GeoIpPolicy | null;
+  canWrite: boolean;
+  onDismissNotice: () => void;
+}) {
   if (!policy) {
     return (
       <section className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4 text-sm text-[var(--text-muted)]">
@@ -48,6 +56,32 @@ export function PolicyCard({ policy }: { policy: GeoIpPolicy | null }) {
 
   return (
     <section className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4 space-y-4">
+      {policy.notice && (
+        <div className="flex gap-2 rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+          <Info className="h-4 w-4 shrink-0" aria-hidden />
+          <span className="flex-1">{policy.notice}</span>
+          {canWrite && (
+            <button
+              type="button"
+              onClick={onDismissNotice}
+              className="shrink-0 text-sky-300 hover:text-white"
+              aria-label="Dismiss notice"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      )}
+      {policy.allowlist_suspended && (
+        <div className="flex gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
+          <span>
+            {policy.allowlist_suspended.charAt(0).toUpperCase() + policy.allowlist_suspended.slice(1)}. Blocks still
+            apply.
+          </span>
+        </div>
+      )}
+
       <header className="flex items-start gap-3">
         {policy.mode === "off" ? (
           <ShieldOff className="h-5 w-5 mt-0.5 text-[var(--text-muted)]" aria-hidden />

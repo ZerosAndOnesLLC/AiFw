@@ -723,9 +723,10 @@ pub struct GeoIpEntry {
     pub country: String,
     /// Whether matching countries are allowed or blocked
     pub action: GeoIpAction,
-    /// Traffic a block applies to; absent in backups taken before #735
-    #[serde(default)]
-    pub direction: GeoIpDirection,
+    /// Traffic a block applies to. `None` = a backup taken before #735,
+    /// when blocks were inbound-only and `allow` did nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<GeoIpDirection>,
     /// Optional human-readable label
     pub label: Option<String>,
     /// Whether the entry is enforced

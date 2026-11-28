@@ -26,6 +26,7 @@ mod tests {
                 age_secs: 120,
                 iface: None,
                 rtable: None,
+                direction: None,
             },
             PfState {
                 id: 2,
@@ -42,6 +43,7 @@ mod tests {
                 age_secs: 60,
                 iface: None,
                 rtable: None,
+                direction: None,
             },
             PfState {
                 id: 3,
@@ -58,6 +60,7 @@ mod tests {
                 age_secs: 5,
                 iface: None,
                 rtable: None,
+                direction: None,
             },
             PfState {
                 id: 4,
@@ -74,6 +77,7 @@ mod tests {
                 age_secs: 7200,
                 iface: None,
                 rtable: None,
+                direction: None,
             },
         ]
     }

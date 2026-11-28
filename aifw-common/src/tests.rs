@@ -1108,6 +1108,16 @@ mod tests {
     }
 
     #[test]
+    fn test_geolite2_blocks_offers_registered_country_as_second_choice() {
+        let blocks = "network,geoname_id,registered_country_geoname_id\n\
+                       1.0.0.0/24,6255148,2921044\n\
+                       1.0.1.0/24,2921044,2921044\n";
+        let rows: Vec<_> = geolite2_blocks(blocks).collect();
+        assert_eq!((rows[0].2, rows[0].3), (6255148, Some(2921044)));
+        assert_eq!(rows[1].3, None, "no second choice when it's the same id");
+    }
+
+    #[test]
     fn test_geolite2_blocks_skips_rows_with_no_country_at_all() {
         let blocks = "network,geoname_id,registered_country_geoname_id\n\
                        1.0.0.0/24,,\n\
@@ -1392,6 +1402,30 @@ mod tests {
             assert!(plan.block_in.is_empty());
             assert!(plan.pf_rules().is_empty());
             assert_eq!(plan.empty_countries, vec![CountryCode("ZZ".into())]);
+        }
+
+        #[test]
+        fn allowlist_suspended_when_an_allowed_country_has_no_networks() {
+            // A missing database (or unknown code) must not blackhole the WAN.
+            let plan = compile(
+                &[
+                    rule("ZZ", GeoIpAction::Allow, GeoIpDirection::In),
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::In),
+                ],
+                &["em0"],
+            );
+            assert!(plan.allow_in.is_none());
+            assert!(plan.allowlist_suspended.as_deref().unwrap().contains("ZZ"));
+            assert_eq!(plan.mode(), GeoIpMode::Blocklist, "blocks still apply");
+            assert!(!plan.pf_rules().iter().any(|r| r.contains(TABLE_ALLOW_IN)));
+        }
+
+        #[test]
+        fn allowlist_suspended_without_a_wan_interface() {
+            let plan = compile(&[rule("US", GeoIpAction::Allow, GeoIpDirection::In)], &[]);
+            assert!(plan.allow_in.is_none());
+            assert!(plan.allowlist_suspended.as_deref().unwrap().contains("WAN"));
+            assert!(plan.pf_rules().is_empty());
         }
 
         #[test]

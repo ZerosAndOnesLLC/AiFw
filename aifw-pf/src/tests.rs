@@ -135,6 +135,7 @@ mod tests {
             age_secs: 0,
             iface: None,
             rtable: None,
+            direction: None,
         };
         let mock = PfMock::new();
         mock.inject_states(vec![st("5.0.0.1", "10.0.0.1"), st("8.8.8.8", "10.0.0.1")])

@@ -89,6 +89,10 @@ pub struct GeoIpPlan {
     pub wan_ifaces: Vec<String>,
     /// Active rules whose country has no networks in the loaded database
     pub empty_countries: Vec<CountryCode>,
+    /// Why allow-list rules exist but allow-list mode is not enforced, if
+    /// so. Enforcing it then would cut off far more than intended, so the
+    /// policy fails open for the allow-list (blocks still apply).
+    pub allowlist_suspended: Option<String>,
 }
 
 impl GeoIpPlan {
@@ -200,11 +204,45 @@ pub fn compile_policy<'a>(
         }
     }
 
-    let allow_in = allow_in.map(|mut allow| {
-        allow.extend(bypass_ranges());
-        allow.extend_from_slice(wan_subnets);
-        aggregate_cidrs(allow)
-    });
+    // Allow-list mode drops everything not listed, so it is only enforced
+    // when the list is trustworthy: every allowed country has networks in
+    // the loaded database (a missing database or an unknown code would
+    // otherwise blackhole the whole WAN, operator included) and the WAN is
+    // known (otherwise LAN/VPN hosts with public addresses would be cut).
+    let allowed: Vec<&CountryCode> = rules
+        .iter()
+        .filter(|r| r.status == GeoIpRuleStatus::Active && r.action == GeoIpAction::Allow)
+        .map(|r| &r.country)
+        .collect();
+    let missing: Vec<String> = allowed
+        .iter()
+        .filter(|cc| empty_countries.contains(cc))
+        .map(|cc| cc.0.clone())
+        .collect();
+    let allowlist_suspended = if allow_in.is_none() {
+        None
+    } else if !missing.is_empty() {
+        Some(format!(
+            "allow-list not enforced: no networks in the database for {} (load the GeoLite2 database or fix the code)",
+            missing.join(", ")
+        ))
+    } else if wan_ifaces.is_empty() {
+        Some(
+            "allow-list not enforced: no interface has the WAN role, and applying it on every interface would cut off LAN and VPN hosts"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let allow_in = if allowlist_suspended.is_some() {
+        None
+    } else {
+        allow_in.map(|mut allow| {
+            allow.extend(bypass_ranges());
+            allow.extend_from_slice(wan_subnets);
+            aggregate_cidrs(allow)
+        })
+    };
 
     GeoIpPlan {
         block_in: aggregate_cidrs(block_in),
@@ -212,6 +250,7 @@ pub fn compile_policy<'a>(
         allow_in,
         wan_ifaces: wan_ifaces.to_vec(),
         empty_countries,
+        allowlist_suspended,
     }
 }
 

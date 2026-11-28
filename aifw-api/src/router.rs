@@ -218,6 +218,7 @@ pub(crate) fn geoip_write() -> Router<AppState> {
             "/api/v1/geoip/traffic/reset",
             post(routes::reset_geoip_traffic),
         )
+        .route("/api/v1/geoip/notice", delete(routes::dismiss_geoip_notice))
         .route(
             "/api/v1/geoip/database/refresh",
             post(routes::refresh_geoip_database),

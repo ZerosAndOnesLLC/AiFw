@@ -94,6 +94,10 @@ export interface GeoIpPolicy {
   /** Active rules whose country has no networks in the database */
   empty_countries: string[];
   unlocated_rows: number;
+  /** Allow rules exist but allow-list mode isn't enforced, and why */
+  allowlist_suspended: string | null;
+  /** One-time operator notice (e.g. allow rules disabled at upgrade) */
+  notice: string | null;
   traffic: GeoIpTraffic;
 }
 
@@ -156,6 +160,10 @@ export function getPolicy(): Promise<GeoIpPolicy> {
 
 export function checkIp(ip: string): Promise<GeoIpCheck> {
   return api.get<{ data: GeoIpCheck }>(`${BASE}/check/${encodeURIComponent(ip)}`).then((r) => r.data);
+}
+
+export function dismissNotice(): Promise<void> {
+  return api.delete(`${BASE}/notice`).then(() => undefined);
 }
 
 export function resetTraffic(): Promise<GeoIpTraffic> {

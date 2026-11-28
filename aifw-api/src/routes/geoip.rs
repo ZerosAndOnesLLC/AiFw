@@ -38,7 +38,9 @@ pub struct DeleteGeoIpRuleQuery {
     pub confirm_lockout: bool,
 }
 
-/// Error with a message body the UI / CLI can show.
+/// Error with a message body the UI / CLI can show (geo-IP refusals need
+/// explaining). Engine errors go through [`engine_error_body`]; `api_err`
+/// is only for request-shape problems caught before the engine.
 type ApiErr = (StatusCode, Json<MessageResponse>);
 
 fn api_err(code: StatusCode, message: impl Into<String>) -> ApiErr {
@@ -50,60 +52,15 @@ fn api_err(code: StatusCode, message: impl Into<String>) -> ApiErr {
     )
 }
 
-/// Engine error → status with the validation reason kept (geo-IP refusals
-/// need explaining: duplicate country, allow-list direction, memory).
-fn engine_err(e: aifw_common::AifwError) -> ApiErr {
-    match e {
-        aifw_common::AifwError::Validation(m) => api_err(StatusCode::BAD_REQUEST, m),
-        aifw_common::AifwError::NotFound(m) => api_err(StatusCode::NOT_FOUND, m),
-        other => {
-            tracing::error!(error = %other, "geoip: engine call failed");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "geo-ip operation failed; see the API log",
-            )
-        }
+/// Who is asking, for the engine's lockout guard.
+fn requester(
+    client: Option<Extension<crate::client_ip::ClientIp>>,
+    confirm_lockout: bool,
+) -> aifw_core::geoip::Requester {
+    aifw_core::geoip::Requester {
+        client: client.and_then(|c| c.0.0),
+        confirm_lockout,
     }
-}
-
-/// Refuse a rule set that would cut off the requesting client unless the
-/// caller confirmed it. Also enforces the memory ceiling (400).
-pub(crate) async fn guard_candidate(
-    state: &AppState,
-    rules: Vec<GeoIpRule>,
-    client: Option<std::net::IpAddr>,
-    confirmed: bool,
-) -> Result<(), ApiErr> {
-    let check = state
-        .geoip_engine
-        .check_candidate(rules, client)
-        .await
-        .map_err(engine_err)?;
-    if check.locks_out && !confirmed {
-        let ip = client.map(|i| i.to_string()).unwrap_or_default();
-        let country = match client {
-            Some(i) => state
-                .geoip_engine
-                .lookup(i)
-                .await
-                .country
-                .map(|c| format!(" ({c})"))
-                .unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            format!(
-                "This change would block your own address {ip}{country} from reaching the firewall over the WAN. \
-                 (To apply it anyway, set confirm_lockout; CLI: --confirm-lockout.)"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn client_ip(client: Option<Extension<crate::client_ip::ClientIp>>) -> Option<std::net::IpAddr> {
-    client.and_then(|c| c.0.0)
 }
 
 /// Settings for the database: `null` clears the key; absent fields are
@@ -160,7 +117,7 @@ async fn apply(state: &AppState) -> Result<(), ApiErr> {
 
 fn parse_direction(d: Option<&str>) -> Result<GeoIpDirection, ApiErr> {
     match d {
-        Some(d) => GeoIpDirection::parse(d).map_err(engine_err),
+        Some(d) => GeoIpDirection::parse(d).map_err(engine_error_body),
         // Allow-list entries are inbound; blocks default to inbound too.
         None => Ok(GeoIpDirection::In),
     }
@@ -183,8 +140,8 @@ pub async fn create_geoip_rule(
     client: Option<Extension<crate::client_ip::ClientIp>>,
     Json(req): Json<CreateGeoIpRuleRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<GeoIpRule>>), ApiErr> {
-    let country = CountryCode::new(&req.country_code).map_err(engine_err)?;
-    let action = GeoIpAction::parse(&req.action).map_err(engine_err)?;
+    let country = CountryCode::new(&req.country_code).map_err(engine_error_body)?;
+    let action = GeoIpAction::parse(&req.action).map_err(engine_error_body)?;
     let mut rule = GeoIpRule::new(country, action);
     rule.direction = parse_direction(req.direction.as_deref())?;
     rule.label = req
@@ -194,13 +151,11 @@ pub async fn create_geoip_rule(
     if let Some(s) = req.status.as_deref() {
         rule.status = parse_status(s)?;
     }
-    let mut rules = state.geoip_engine.list().await.map_err(engine_err)?;
-    aifw_core::geoip::GeoIpEngine::validate(&rule).map_err(engine_err)?;
-    aifw_core::geoip::GeoIpEngine::check_conflicts(&rule, &rules).map_err(engine_err)?;
-    rules.push(rule.clone());
-    guard_candidate(&state, rules, client_ip(client), req.confirm_lockout).await?;
-
-    let rule = state.geoip_engine.add(rule).await.map_err(engine_err)?;
+    let rule = state
+        .geoip_engine
+        .add_guarded(rule, requester(client, req.confirm_lockout))
+        .await
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(
         &state,
@@ -234,11 +189,15 @@ pub async fn update_geoip_rule(
 ) -> Result<Json<ApiResponse<GeoIpRule>>, ApiErr> {
     let uuid =
         Uuid::parse_str(&id).map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid rule id"))?;
-    let mut rule = state.geoip_engine.get(uuid).await.map_err(engine_err)?;
-    rule.country = CountryCode::new(&req.country_code).map_err(engine_err)?;
-    rule.action = GeoIpAction::parse(&req.action).map_err(engine_err)?;
+    let mut rule = state
+        .geoip_engine
+        .get(uuid)
+        .await
+        .map_err(engine_error_body)?;
+    rule.country = CountryCode::new(&req.country_code).map_err(engine_error_body)?;
+    rule.action = GeoIpAction::parse(&req.action).map_err(engine_error_body)?;
     rule.direction = match req.direction.as_deref() {
-        Some(d) => GeoIpDirection::parse(d).map_err(engine_err)?,
+        Some(d) => GeoIpDirection::parse(d).map_err(engine_error_body)?,
         // Switching to allow-list resets the direction to inbound.
         None if rule.action == GeoIpAction::Allow => GeoIpDirection::In,
         None => rule.direction,
@@ -249,14 +208,11 @@ pub async fn update_geoip_rule(
     if let Some(label) = req.label {
         rule.label = Some(label.trim().to_string()).filter(|l| !l.is_empty());
     }
-    let mut rules = state.geoip_engine.list().await.map_err(engine_err)?;
-    aifw_core::geoip::GeoIpEngine::validate(&rule).map_err(engine_err)?;
-    aifw_core::geoip::GeoIpEngine::check_conflicts(&rule, &rules).map_err(engine_err)?;
-    rules.retain(|r| r.id != rule.id);
-    rules.push(rule.clone());
-    guard_candidate(&state, rules, client_ip(client), req.confirm_lockout).await?;
-
-    state.geoip_engine.update(&rule).await.map_err(engine_err)?;
+    state
+        .geoip_engine
+        .update_guarded(&rule, requester(client, req.confirm_lockout))
+        .await
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(
         &state,
@@ -285,17 +241,11 @@ pub async fn delete_geoip_rule(
 ) -> Result<Json<MessageResponse>, ApiErr> {
     let uuid =
         Uuid::parse_str(&id).map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid rule id"))?;
-    let mut rules = state.geoip_engine.list().await.map_err(engine_err)?;
-    if !rules.iter().any(|r| r.id == uuid) {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            format!("geo-ip rule {id} not found"),
-        ));
-    }
-    // Removing one country from an allow-list can cut off an admin there.
-    rules.retain(|r| r.id != uuid);
-    guard_candidate(&state, rules, client_ip(client), q.confirm_lockout).await?;
-    state.geoip_engine.delete(uuid).await.map_err(engine_err)?;
+    state
+        .geoip_engine
+        .delete_guarded(uuid, requester(client, q.confirm_lockout))
+        .await
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(&state, &user, format!("geo-ip rule {id} deleted")).await;
     Ok(Json(MessageResponse {
@@ -311,7 +261,7 @@ pub async fn get_geoip_policy(
         .geoip_engine
         .policy_status()
         .await
-        .map_err(engine_err)?;
+        .map_err(engine_error_body)?;
     Ok(Json(ApiResponse { data }))
 }
 
@@ -326,8 +276,26 @@ pub async fn geoip_check(
             format!("not an IP address: {ip_str}"),
         )
     })?;
-    let data = state.geoip_engine.check(ip).await.map_err(engine_err)?;
+    let data = state
+        .geoip_engine
+        .check(ip)
+        .await
+        .map_err(engine_error_body)?;
     Ok(Json(ApiResponse { data }))
+}
+
+/// Dismiss the one-time operator notice.
+pub async fn dismiss_geoip_notice(
+    State(state): State<AppState>,
+) -> Result<Json<MessageResponse>, ApiErr> {
+    state
+        .geoip_engine
+        .clear_notice()
+        .await
+        .map_err(engine_error_body)?;
+    Ok(Json(MessageResponse {
+        message: "Notice dismissed".into(),
+    }))
 }
 
 /// Zero the blocked-traffic totals.
@@ -339,7 +307,7 @@ pub async fn reset_geoip_traffic(
         .geoip_engine
         .reset_traffic()
         .await
-        .map_err(engine_err)?;
+        .map_err(engine_error_body)?;
     audit(
         &state,
         &user,

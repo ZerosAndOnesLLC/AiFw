@@ -241,6 +241,11 @@ impl PfBackend for PfIoctl {
                     age_secs: 0,
                     iface,
                     rtable: None,
+                    direction: Some(if arrow == "<-" {
+                        crate::types::StateDirection::In
+                    } else {
+                        crate::types::StateDirection::Out
+                    }),
                 });
             } else if let Some(ref mut s) = current {
                 // Detail line — extract bytes, packets, age

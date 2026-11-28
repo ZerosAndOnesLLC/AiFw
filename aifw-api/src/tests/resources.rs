@@ -622,22 +622,47 @@ async fn geoip_policy_check_traffic_and_lockout() {
     // Lockout guard: an admin coming from a US address may not switch on
     // a US-less allow-list without confirming.
     let us_admin = Some("8.8.8.8".parse().unwrap());
-    let ru_only = vec![{
-        let mut r = aifw_common::GeoIpRule::new(
-            aifw_common::CountryCode::new("RU").unwrap(),
-            aifw_common::GeoIpAction::Allow,
-        );
-        r.direction = aifw_common::GeoIpDirection::In;
-        r
-    }];
-    let err = crate::routes::geoip::guard_candidate(&state, ru_only.clone(), us_admin, false)
+    // The allow-list is only enforced with a WAN interface known.
+    sqlx::query(
+        "INSERT OR REPLACE INTO interface_roles (interface_name, role, updated_at) VALUES ('em0', 'WAN', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let mut ru = state
+        .geoip_engine
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.country.0 == "RU")
+        .unwrap();
+    ru.action = aifw_common::GeoIpAction::Allow;
+    ru.direction = aifw_common::GeoIpDirection::In;
+    let by = |confirm_lockout| aifw_core::geoip::Requester {
+        client: us_admin,
+        confirm_lockout,
+    };
+    let err = state
+        .geoip_engine
+        .update_guarded(&ru, by(false))
         .await
         .unwrap_err();
-    assert_eq!(err.0, StatusCode::CONFLICT);
-    assert!(err.1.message.contains("8.8.8.8 (US)"), "{}", err.1.message);
-    assert!(
-        crate::routes::geoip::guard_candidate(&state, ru_only, us_admin, true)
-            .await
-            .is_ok()
+    let (code, body) = crate::routes::engine_error_body(err);
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body.message.contains("8.8.8.8 (US)"), "{}", body.message);
+    assert_eq!(
+        state.geoip_engine.get(ru.id).await.unwrap().action,
+        aifw_common::GeoIpAction::Block,
+        "refused change must not be saved"
+    );
+    state
+        .geoip_engine
+        .update_guarded(&ru, by(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.geoip_engine.get(ru.id).await.unwrap().action,
+        aifw_common::GeoIpAction::Allow
     );
 }
