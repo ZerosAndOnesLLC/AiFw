@@ -92,9 +92,9 @@ pub fn generate_pf_conf(config: &SetupConfig) -> String {
     lines.push(String::new());
 
     lines.push("# AiFw filter anchors".to_string());
-    // Order comes from aifw_common::anchors::FILTER_HOOKS: multi-WAN anchors
-    // first so policy-routing decisions (route-to / rtable) are set before
-    // general filtering.
+    // Order comes from aifw_common::anchors::FILTER_HOOKS: block-only
+    // anchors (plugins, geo-IP) first, then multi-WAN so policy-routing
+    // decisions (route-to / rtable) are set before general filtering.
     for anchor in aifw_common::anchors::FILTER_HOOKS {
         lines.push(format!("anchor \"{anchor}\""));
     }
@@ -275,5 +275,23 @@ mod pf_conf_tests {
             .find("\nanchor \"aifw-pbr\"")
             .expect("pbr hook missing");
         assert!(nd < plugins && plugins < pbr);
+    }
+
+    /// #735: geo-IP blocks must be hooked before the multi-WAN `pass quick`
+    /// rules and the base ruleset, whose `quick` rules otherwise decide
+    /// every packet first.
+    #[test]
+    fn geoip_hook_precedes_pass_quick_anchors() {
+        let conf = super::tests_support::test_pf_conf();
+        // Trailing quote + newline so "aifw" doesn't match "aifw-…".
+        let pos = |a: &str| {
+            conf.find(&format!("\nanchor \"{a}\"\n"))
+                .unwrap_or_else(|| panic!("{a} hook missing"))
+        };
+        let geoip = pos("aifw-geoip");
+        assert!(pos("aifw-plugins") < geoip);
+        for later in ["aifw-pbr", "aifw-mwan-reply", "aifw", "aifw-vpn"] {
+            assert!(geoip < pos(later), "aifw-geoip must precede {later}");
+        }
     }
 }
