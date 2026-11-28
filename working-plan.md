@@ -199,4 +199,4 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
       need the VM.
 - [x] README, docs (geoip page), CLAUDE.md anchor-ordering note; `cargo
       test`, `npm run lint`, `npm run build`.
-- [ ] Open the PR referencing #735.
+- [x] Open the PR referencing #735 — PR #738.
