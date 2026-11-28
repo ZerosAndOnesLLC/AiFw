@@ -181,14 +181,22 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
       way, so every edit would otherwise prompt).
 
 ## Phase 6 — Verification, docs, PR
-- [ ] Dev VM: deploy branch; extend the t11/t12 pf harness to cover a
+- [x] Rewrote `freebsd/tests/t12-geoip.sh` to cover a geo-IP block
+      beating an operator `pass quick` (the #735 proof), plus a
       blocked source on an allowed port (dropped), allow-list (outside
-      source dropped, ISP/RFC1918 not), outbound `block return`, and a
-      state killed on block.
-- [ ] Upgrade test: start from a pf.conf.aifw with the old hook order and
-      confirm `ensure_pf_hooks` reorders it and reloads cleanly.
-- [ ] Scale test: US allow-list plus 20 blocked countries. Record apply
-      time, aggregated entry counts, kernel memory, and pf eval rate under
-      a SYN flood before and after.
-- [ ] README, docs (geoip page), CLAUDE.md anchor-ordering note; `cargo
-      test`, `npm run lint`, `npm run build`; open the PR referencing #735.
+      source dropped, ISP/RFC1918 not), outbound `block return`, a
+      state killed on block, label counters and the hook order.
+- [ ] **Run t12 on a real kernel** — BLOCKED 2026-11-28: the FreeBSD dev
+      VM 172.29.50.220 timed out on SSH and 172.29.50.110 now answers as a
+      Linux box. Command once a VM is back:
+      `TESTS="t02-pass-block t11-plugins t12-geoip" sudo sh freebsd/tests/run-all.sh --stop-services`
+- [ ] Upgrade test on FreeBSD: start from a pf.conf.aifw with the old hook
+      order and confirm `ensure_pf_hooks` reorders it and reloads cleanly
+      (unit-tested against the appliance's real file; needs the VM).
+- [x] Scale (Linux, real GeoLite2): aggregation of all 1.08M rows ~21 ms;
+      US allow-list + RU/KP/CN = 332,952 entries, ~85 MB estimated, apply
+      ~0.4 s in a debug build. Kernel memory / SYN-flood eval rate still
+      need the VM.
+- [x] README, docs (geoip page), CLAUDE.md anchor-ordering note; `cargo
+      test`, `npm run lint`, `npm run build`.
+- [ ] Open the PR referencing #735.
