@@ -3,7 +3,7 @@
 
 use crate::backend::PfBackend;
 use crate::error::PfError;
-use crate::types::{PfState, PfStats, PfTableEntry};
+use crate::types::{PfLabelCounter, PfState, PfStats, PfTableEntry};
 use async_trait::async_trait;
 use std::net::IpAddr;
 use tokio::process::Command;
@@ -576,6 +576,17 @@ impl PfBackend for PfIoctl {
         Ok(parse_killed_count(&out))
     }
 
+    async fn kill_states_between(&self, src: IpAddr, dst: IpAddr) -> Result<u64, PfError> {
+        let (src, dst) = (src.to_string(), dst.to_string());
+        let out = pfctl(&["-k", &src, "-k", &dst]).await?;
+        Ok(parse_killed_count(&out))
+    }
+
+    async fn get_label_counters(&self, anchor: &str) -> Result<Vec<PfLabelCounter>, PfError> {
+        let out = pfctl(&["-a", anchor, "-sl"]).await?;
+        Ok(parse_label_counters(&out))
+    }
+
     async fn kill_states_for_label(&self, label: &str) -> Result<u64, PfError> {
         // pfctl has no direct "kill states by label" — labels live on rules, not
         // on states in a queryable form. We list states verbosely, find entries
@@ -601,6 +612,40 @@ impl PfBackend for PfIoctl {
         }
         Ok(killed)
     }
+}
+
+/// Parse `pfctl -sl` output: `<label> <evals> <packets> <bytes> …` per
+/// line. Several rules can share a label; their counters are summed.
+/// Malformed lines and pfctl's ALTQ chatter are skipped.
+pub(crate) fn parse_label_counters(s: &str) -> Vec<PfLabelCounter> {
+    let mut out: Vec<PfLabelCounter> = Vec::new();
+    for line in s.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [label, evals, packets, bytes, ..] = f.as_slice() else {
+            continue;
+        };
+        let (Ok(evaluations), Ok(packets), Ok(bytes)) = (
+            evals.parse::<u64>(),
+            packets.parse::<u64>(),
+            bytes.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        match out.iter_mut().find(|c| c.label == *label) {
+            Some(c) => {
+                c.evaluations += evaluations;
+                c.packets += packets;
+                c.bytes += bytes;
+            }
+            None => out.push(PfLabelCounter {
+                label: (*label).to_string(),
+                evaluations,
+                packets,
+                bytes,
+            }),
+        }
+    }
+    out
 }
 
 fn parse_killed_count(s: &str) -> u64 {

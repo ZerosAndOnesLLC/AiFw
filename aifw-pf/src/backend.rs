@@ -1,4 +1,4 @@
-use crate::types::{PfState, PfStats, PfTableEntry};
+use crate::types::{PfLabelCounter, PfState, PfStats, PfTableEntry};
 use async_trait::async_trait;
 use std::net::IpAddr;
 
@@ -110,4 +110,13 @@ pub trait PfBackend: Send + Sync {
 
     /// Kill all pf states tagged with a label (used for force-migrate / policy flush).
     async fn kill_states_for_label(&self, label: &str) -> Result<u64, crate::PfError>;
+
+    /// Kill the states from `src` to `dst` (`pfctl -k src -k dst`). Used to
+    /// cut connections a newly applied block covers — pf only evaluates
+    /// rules for packets that don't match a state. Returns states killed.
+    async fn kill_states_between(&self, src: IpAddr, dst: IpAddr) -> Result<u64, crate::PfError>;
+
+    /// Per-label rule counters for an anchor (`pfctl -a <anchor> -sl`).
+    async fn get_label_counters(&self, anchor: &str)
+    -> Result<Vec<PfLabelCounter>, crate::PfError>;
 }

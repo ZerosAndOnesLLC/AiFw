@@ -32,6 +32,7 @@ aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -f /usr/local/etc/aifw/anchors/ai
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -sr
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -sn
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -sq
+aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -sl
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -Fr
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -Fn
 aifw ALL=(root) NOPASSWD: /sbin/pfctl -a aifw* -Fq
@@ -235,6 +236,11 @@ mod sudoers_tests {
             ("daemon pf drift auto-heal (global -sn)", "/sbin/pfctl -sn"),
             ("daemon pf re-enable after boot", "/sbin/pfctl -e"),
             ("get_queues", "/sbin/pfctl -a aifw* -sq"),
+            (
+                "get_label_counters (geo-IP hits)",
+                "/sbin/pfctl -a aifw* -sl",
+            ),
+            ("kill_states_between", "/sbin/pfctl -k * -k *"),
             ("flush_rules", "/sbin/pfctl -a aifw* -Fr"),
             ("flush_nat_rules", "/sbin/pfctl -a aifw* -Fn"),
             ("flush_queues", "/sbin/pfctl -a aifw* -Fq"),

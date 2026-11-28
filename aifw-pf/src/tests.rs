@@ -102,4 +102,48 @@ mod tests {
         assert_eq!(mock.get_rules("other").await.unwrap().len(), 1);
         assert_eq!(mock.get_rules("nonexistent").await.unwrap().len(), 0);
     }
+
+    #[test]
+    fn label_counters_parse_and_sum_shared_labels() {
+        // Real FreeBSD 15 output (test appliance, #735) plus ALTQ chatter.
+        let out = "No ALTQ support in kernel\nALTQ related functions disabled\n\
+                   geoip-block-in 7 3 180 3 180 0 0 0\n\
+                   geoip-block-in 2 1 60 1 60 0 0 0\n\
+                   geoip-allowlist 10 0 0 0 0 0 0 0\n";
+        let c = crate::ioctl::parse_label_counters(out);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].label, "geoip-block-in");
+        assert_eq!((c[0].evaluations, c[0].packets, c[0].bytes), (9, 4, 240));
+        assert_eq!(c[1].packets, 0);
+    }
+
+    #[tokio::test]
+    async fn mock_kill_states_between_removes_only_that_pair() {
+        use crate::types::PfState;
+        let st = |src: &str, dst: &str| PfState {
+            id: 0,
+            protocol: "tcp".into(),
+            src_addr: src.parse().unwrap(),
+            src_port: 1,
+            dst_addr: dst.parse().unwrap(),
+            dst_port: 443,
+            state: "ESTABLISHED:ESTABLISHED".into(),
+            packets_in: 0,
+            packets_out: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            age_secs: 0,
+            iface: None,
+            rtable: None,
+        };
+        let mock = PfMock::new();
+        mock.inject_states(vec![st("5.0.0.1", "10.0.0.1"), st("8.8.8.8", "10.0.0.1")])
+            .await;
+        let killed = mock
+            .kill_states_between("5.0.0.1".parse().unwrap(), "10.0.0.1".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(killed, 1);
+        assert_eq!(mock.get_states().await.unwrap().len(), 1);
+    }
 }

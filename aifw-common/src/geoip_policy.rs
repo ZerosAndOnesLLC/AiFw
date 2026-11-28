@@ -38,6 +38,8 @@ pub const LABEL_BLOCK_IN: &str = "geoip-block-in";
 pub const LABEL_ALLOWLIST: &str = "geoip-allowlist";
 /// Label on the outbound block rule.
 pub const LABEL_BLOCK_OUT: &str = "geoip-block-out";
+/// Every rule label the policy can emit.
+pub const RULE_LABELS: &[&str] = &[LABEL_BLOCK_IN, LABEL_ALLOWLIST, LABEL_BLOCK_OUT];
 
 /// Ranges that are never geo-located and must never be cut off by
 /// allow-list mode: private, CGNAT, loopback, link-local, multicast and
@@ -217,4 +219,160 @@ pub fn compile_policy<'a>(
 /// allow rule must be inbound.
 pub fn direction_allowed(action: GeoIpAction, direction: GeoIpDirection) -> bool {
     action == GeoIpAction::Block || direction == GeoIpDirection::In
+}
+
+// ============================================================
+// Membership and verdicts
+// ============================================================
+
+/// Sorted, non-overlapping inclusive address ranges for O(log n)
+/// membership tests against a compiled table (state sweeps, the lockout
+/// guard, `/geoip/check`).
+#[derive(Debug, Clone, Default)]
+pub struct CidrSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CidrSet {
+    /// Build from CIDRs (any order, overlaps allowed).
+    pub fn new(cidrs: &[(IpAddr, u8)]) -> Self {
+        let mut set = CidrSet::default();
+        for (ip, prefix) in aggregate_cidrs(cidrs.to_vec()) {
+            match ip {
+                IpAddr::V4(a) => {
+                    let host = 32 - u32::from(prefix);
+                    let m = if host == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << host) - 1
+                    };
+                    let s = u32::from(a);
+                    set.v4.push((s, s | m));
+                }
+                IpAddr::V6(a) => {
+                    let host = 128 - u32::from(prefix);
+                    let m = if host == 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << host) - 1
+                    };
+                    let s = u128::from(a);
+                    set.v6.push((s, s | m));
+                }
+            }
+        }
+        set
+    }
+
+    /// Whether `ip` falls inside the set. IPv4-mapped IPv6 addresses are
+    /// matched as IPv4.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        fn hit<T: Ord + Copy>(ranges: &[(T, T)], x: T) -> bool {
+            let i = ranges.partition_point(|(s, _)| *s <= x);
+            i > 0 && x <= ranges[i - 1].1
+        }
+        match ip {
+            IpAddr::V4(a) => hit(&self.v4, u32::from(a)),
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(v4) => hit(&self.v4, u32::from(v4)),
+                None => hit(&self.v6, u128::from(a)),
+            },
+        }
+    }
+
+    /// No addresses at all.
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+}
+
+/// What the compiled policy does to one address arriving on / leaving via
+/// the WAN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GeoIpVerdict {
+    /// New inbound connections from the address are dropped
+    pub blocked_in: bool,
+    /// The address is in the inbound block table
+    pub in_blocklist: bool,
+    /// Allow-list mode is on and the address is not on it
+    pub outside_allowlist: bool,
+    /// New outbound connections to the address are refused
+    pub blocked_out: bool,
+}
+
+/// Membership sets for a plan, built once and queried many times.
+#[derive(Debug, Clone, Default)]
+pub struct PlanMatcher {
+    block_in: CidrSet,
+    block_out: CidrSet,
+    allow_in: Option<CidrSet>,
+}
+
+impl PlanMatcher {
+    /// Index `plan`'s tables.
+    pub fn new(plan: &GeoIpPlan) -> Self {
+        Self {
+            block_in: CidrSet::new(&plan.block_in),
+            block_out: CidrSet::new(&plan.block_out),
+            allow_in: plan.allow_in.as_deref().map(CidrSet::new),
+        }
+    }
+
+    /// The policy's verdict for `ip`.
+    pub fn verdict(&self, ip: IpAddr) -> GeoIpVerdict {
+        let in_blocklist = self.block_in.contains(ip);
+        let outside_allowlist = self.allow_in.as_ref().is_some_and(|a| !a.contains(ip));
+        GeoIpVerdict {
+            blocked_in: in_blocklist || outside_allowlist,
+            in_blocklist,
+            outside_allowlist,
+            blocked_out: self.block_out.contains(ip),
+        }
+    }
+}
+
+// ============================================================
+// Capacity
+// ============================================================
+
+/// pf's stock `table-entries` limit.
+pub const PF_DEFAULT_TABLE_ENTRIES: u64 = 200_000;
+/// Headroom kept for every other table (threat feeds cap themselves at
+/// 190k, aliases, overload tables) on top of what geo-IP loads.
+pub const TABLE_ENTRIES_RESERVE: u64 = 200_000;
+/// Rough kernel cost of one pf table entry (`pfr_kentry` + radix nodes),
+/// used for the memory ceiling.
+pub const TABLE_ENTRY_BYTES: u64 = 256;
+/// Geo-IP tables may use at most 1/`MEMORY_FRACTION` of physical memory.
+pub const MEMORY_FRACTION: u64 = 8;
+
+/// The `table-entries` limit pf needs so `geoip_entries` fit next to every
+/// other table: never below pf's default, rounded up to 50k so small rule
+/// edits don't reload pf.conf each time.
+pub fn required_table_entries(geoip_entries: u64) -> u64 {
+    let need = geoip_entries + TABLE_ENTRIES_RESERVE;
+    need.max(PF_DEFAULT_TABLE_ENTRIES).div_ceil(50_000) * 50_000
+}
+
+/// Refuse a policy whose tables would take more than
+/// 1/[`MEMORY_FRACTION`] of physical memory (`physmem` bytes; `None` =
+/// unknown, no check). The error names the cost so the operator can trim
+/// the list.
+pub fn check_memory(geoip_entries: u64, physmem: Option<u64>) -> crate::Result<()> {
+    let Some(physmem) = physmem else {
+        return Ok(());
+    };
+    let cost = geoip_entries * TABLE_ENTRY_BYTES;
+    let ceiling = physmem / MEMORY_FRACTION;
+    if cost > ceiling {
+        return Err(crate::AifwError::Validation(format!(
+            "geo-ip policy needs {geoip_entries} pf table entries (~{} MiB of kernel memory), \
+             over the {} MiB allowed on this box ({}% of RAM); allow or block fewer countries",
+            cost >> 20,
+            ceiling >> 20,
+            100 / MEMORY_FRACTION
+        )));
+    }
+    Ok(())
 }

@@ -595,3 +595,174 @@ async fn refresh_due_allows_one_tick_of_slack() {
     set_updated(24 * 3600 - 300).await.unwrap();
     assert!(!engine.refresh_due().await.unwrap());
 }
+
+// --- Phase 3: apply path, states, counters (#735) ---
+
+fn state(src: &str, dst: &str, iface: &str) -> aifw_pf::PfState {
+    aifw_pf::PfState {
+        id: 0,
+        protocol: "tcp".into(),
+        src_addr: src.parse().unwrap(),
+        src_port: 40000,
+        dst_addr: dst.parse().unwrap(),
+        dst_port: 443,
+        state: "ESTABLISHED:ESTABLISHED".into(),
+        packets_in: 0,
+        packets_out: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        age_secs: 0,
+        iface: Some(iface.into()),
+        rtable: None,
+    }
+}
+
+#[tokio::test]
+async fn unchanged_tables_and_rules_are_not_pushed_again() {
+    let (engine, mock) = policy_engine(true).await;
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+    // A second apply with nothing changed must not touch tables or rules.
+    mock.fail_op("replace_table_entries").await;
+    mock.fail_op("load_rules").await;
+    engine.apply_rules().await.unwrap();
+    // A real change still goes through (and fails here, as injected).
+    engine
+        .add(rule("KP", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    assert!(engine.apply_rules().await.is_err());
+}
+
+#[tokio::test]
+async fn blocking_a_country_cuts_its_existing_connections() {
+    let (engine, mock) = policy_engine(true).await;
+    mock.inject_states(vec![
+        state("5.0.0.9", "203.0.113.2", "em0"), // RU → us, on the WAN: cut
+        state("8.8.8.8", "203.0.113.2", "em0"), // US → us: kept
+        state("5.0.0.9", "192.168.1.5", "em1"), // RU source seen on the LAN: kept
+        state("192.168.1.5", "1.0.0.7", "em1"), // LAN → CN: kept until CN is blocked outbound
+    ])
+    .await;
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+    let left = mock.get_states().await.unwrap();
+    assert_eq!(left.len(), 3);
+    assert!(
+        !left
+            .iter()
+            .any(|s| s.src_addr.to_string() == "5.0.0.9" && s.iface.as_deref() == Some("em0"))
+    );
+
+    engine
+        .add(rule("CN", GeoIpAction::Block, GeoIpDirection::Out))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+    let left = mock.get_states().await.unwrap();
+    assert_eq!(left.len(), 2, "outbound block cuts LAN → CN");
+}
+
+#[tokio::test]
+async fn traffic_counters_survive_anchor_reloads_and_restarts() {
+    use aifw_pf::PfLabelCounter;
+    let (engine, mock) = policy_engine(true).await;
+    let set = |p: u64| {
+        let mock = mock.clone();
+        async move {
+            mock.set_label_counters(
+                "aifw-geoip",
+                vec![
+                    PfLabelCounter {
+                        label: "geoip-block-in".into(),
+                        evaluations: p,
+                        packets: p,
+                        bytes: p * 60,
+                    },
+                    PfLabelCounter {
+                        label: "geoip-block-out".into(),
+                        evaluations: 1,
+                        packets: 1,
+                        bytes: 40,
+                    },
+                ],
+            )
+            .await
+        }
+    };
+    set(10).await;
+    let t = engine.traffic().await;
+    assert_eq!((t.inbound.packets, t.inbound.bytes), (10, 600));
+    assert_eq!(t.outbound.packets, 1);
+    assert!(t.since.is_some());
+
+    // pf zeroed the counters (anchor reload) and counted 3 more since.
+    set(3).await;
+    assert_eq!(engine.traffic().await.inbound.packets, 13);
+
+    // Checkpoint, then a fresh engine (API restart) over the same DB.
+    engine.persist_traffic().await.unwrap();
+    let again = crate::geoip::GeoIpEngine::new(engine.pool().clone(), mock.clone());
+    assert_eq!(again.traffic().await.inbound.packets, 13);
+
+    // Reset zeroes the totals; new traffic counts from there.
+    let t = again.reset_traffic().await.unwrap();
+    assert_eq!(t.inbound.packets, 0);
+    set(5).await;
+    assert_eq!(again.traffic().await.inbound.packets, 2);
+}
+
+#[tokio::test]
+async fn check_and_candidate_verdicts() {
+    let (engine, _) = policy_engine(true).await;
+    engine
+        .add(rule("US", GeoIpAction::Allow, GeoIpDirection::In))
+        .await
+        .unwrap();
+    let c = engine.check("8.8.8.8".parse().unwrap()).await.unwrap();
+    assert_eq!(c.lookup.country.unwrap().0, "US");
+    assert!(!c.verdict.blocked_in);
+    let c = engine.check("5.0.0.1".parse().unwrap()).await.unwrap();
+    assert!(c.verdict.blocked_in && c.verdict.outside_allowlist);
+
+    // Adding RU as a block wouldn't lock out a US admin, but blocking the
+    // admin's own country would.
+    let mut rules = engine.list().await.unwrap();
+    rules.push(rule("RU", GeoIpAction::Block, GeoIpDirection::In));
+    let us_admin = Some("8.8.8.8".parse().unwrap());
+    assert!(
+        !engine
+            .check_candidate(rules, us_admin)
+            .await
+            .unwrap()
+            .locks_out
+    );
+    let rules = vec![rule("US", GeoIpAction::Block, GeoIpDirection::In)];
+    assert!(
+        engine
+            .check_candidate(rules.clone(), us_admin)
+            .await
+            .unwrap()
+            .locks_out
+    );
+    // A LAN admin is never locked out.
+    let lan_admin = Some("192.168.1.5".parse().unwrap());
+    assert!(
+        !engine
+            .check_candidate(rules, lan_admin)
+            .await
+            .unwrap()
+            .locks_out
+    );
+
+    let st = engine.policy_status().await.unwrap();
+    assert_eq!(st.mode, aifw_common::GeoIpMode::Allowlist);
+    assert_eq!(st.wan_interfaces, vec!["em0".to_string()]);
+    assert!(st.entries > 0 && st.required_table_entries >= 200_000);
+}

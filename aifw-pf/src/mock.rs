@@ -1,6 +1,6 @@
 use crate::backend::PfBackend;
 use crate::error::PfError;
-use crate::types::{PfState, PfStats, PfTableEntry};
+use crate::types::{PfLabelCounter, PfState, PfStats, PfTableEntry};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -15,6 +15,7 @@ pub struct PfMock {
     queues: RwLock<HashMap<String, Vec<String>>>,
     tables: RwLock<HashMap<String, Vec<IpAddr>>>,
     states: RwLock<Vec<PfState>>,
+    label_counters: RwLock<HashMap<String, Vec<PfLabelCounter>>>,
     running: RwLock<bool>,
     iface_fibs: RwLock<HashMap<String, u32>>,
     fib_count: RwLock<u32>,
@@ -30,6 +31,7 @@ impl PfMock {
             queues: RwLock::new(HashMap::new()),
             tables: RwLock::new(HashMap::new()),
             states: RwLock::new(Vec::new()),
+            label_counters: RwLock::new(HashMap::new()),
             running: RwLock::new(true),
             iface_fibs: RwLock::new(HashMap::new()),
             fib_count: RwLock::new(1),
@@ -59,6 +61,15 @@ impl PfMock {
     /// Override the number of available FIBs for testing multi-WAN scenarios.
     pub async fn set_fib_count(&self, n: u32) {
         *self.fib_count.write().await = n.max(1);
+    }
+
+    /// Set the label counters [`PfBackend::get_label_counters`] reports
+    /// for `anchor`.
+    pub async fn set_label_counters(&self, anchor: &str, counters: Vec<PfLabelCounter>) {
+        self.label_counters
+            .write()
+            .await
+            .insert(anchor.to_string(), counters);
     }
 
     /// Inject mock states for testing
@@ -298,5 +309,24 @@ impl PfBackend for PfMock {
     async fn kill_states_for_label(&self, label: &str) -> Result<u64, PfError> {
         tracing::debug!(label, "mock: kill_states_for_label");
         Ok(0)
+    }
+
+    async fn kill_states_between(&self, src: IpAddr, dst: IpAddr) -> Result<u64, PfError> {
+        self.check_fail("kill_states_between").await?;
+        let mut states = self.states.write().await;
+        let before = states.len();
+        states.retain(|s| !(s.src_addr == src && s.dst_addr == dst));
+        Ok((before - states.len()) as u64)
+    }
+
+    async fn get_label_counters(&self, anchor: &str) -> Result<Vec<PfLabelCounter>, PfError> {
+        self.check_fail("get_label_counters").await?;
+        Ok(self
+            .label_counters
+            .read()
+            .await
+            .get(anchor)
+            .cloned()
+            .unwrap_or_default())
     }
 }

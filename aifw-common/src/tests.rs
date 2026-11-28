@@ -1395,6 +1395,59 @@ mod tests {
         }
 
         #[test]
+        fn matcher_verdicts() {
+            let plan = compile(
+                &[
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::Both),
+                    rule("US", GeoIpAction::Allow, GeoIpDirection::In),
+                ],
+                &["em0"],
+            );
+            let m = PlanMatcher::new(&plan);
+            let v = |s: &str| m.verdict(s.parse().unwrap());
+            assert!(
+                v("5.0.0.9").blocked_in && v("5.0.0.9").in_blocklist && v("5.0.0.9").blocked_out
+            );
+            assert!(v("2a00:1::1").blocked_in, "IPv6 block");
+            assert!(!v("8.8.8.8").blocked_in, "allow-listed");
+            assert!(v("1.1.1.1").blocked_in && v("1.1.1.1").outside_allowlist);
+            assert!(
+                !v("192.168.1.10").blocked_in,
+                "private ranges bypass the allow-list"
+            );
+            assert!(
+                !v("203.0.113.7").blocked_in,
+                "the WAN subnet bypasses the allow-list"
+            );
+            assert!(v("::ffff:5.0.0.9").blocked_in, "v4-mapped v6 matches as v4");
+        }
+
+        #[test]
+        fn cidr_set_edges() {
+            let set = CidrSet::new(&[net("10.0.0.0/8"), net("0.0.0.0/32"), net("::/0")]);
+            assert!(set.contains("10.255.255.255".parse().unwrap()));
+            assert!(!set.contains("11.0.0.0".parse().unwrap()));
+            assert!(set.contains("0.0.0.0".parse().unwrap()));
+            assert!(set.contains("ffff::1".parse().unwrap()));
+            assert!(CidrSet::new(&[]).is_empty());
+        }
+
+        #[test]
+        fn capacity_math() {
+            assert_eq!(required_table_entries(0), 200_000);
+            assert_eq!(required_table_entries(1), 250_000);
+            // US-only allow-list from the real GeoLite2 release.
+            assert_eq!(required_table_entries(262_029 + 11), 500_000);
+            assert!(check_memory(262_040, None).is_ok());
+            assert!(
+                check_memory(262_040, Some(1 << 30)).is_ok(),
+                "1 GiB box holds a US allow-list"
+            );
+            let err = check_memory(1_078_612, Some(1 << 30)).unwrap_err();
+            assert!(err.to_string().contains("MiB"), "{err}");
+        }
+
+        #[test]
         fn tables_always_lists_all_three_so_stale_content_is_cleared() {
             let plan = compile(
                 &[rule("RU", GeoIpAction::Block, GeoIpDirection::In)],

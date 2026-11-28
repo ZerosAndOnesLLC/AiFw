@@ -74,3 +74,16 @@ pub struct PfTableEntry {
     /// Bytes matched against this entry
     pub bytes: u64,
 }
+
+/// Counters for every rule carrying one label in an anchor (`pfctl -sl`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PfLabelCounter {
+    /// The rule label
+    pub label: String,
+    /// Times the rule was evaluated
+    pub evaluations: u64,
+    /// Packets that matched the rule
+    pub packets: u64,
+    /// Bytes that matched the rule
+    pub bytes: u64,
+}

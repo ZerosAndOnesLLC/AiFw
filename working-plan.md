@@ -104,30 +104,43 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
   stays as an operator note. UI/CLI wording follows in Phases 4–5.
 
 ## Phase 3 — Apply path: capacity, atomicity, states
-- [ ] Apply order: fill tables first (`-T replace` is atomic), then load the
+- [x] Apply order: fill tables first (`-T replace` is atomic), then load the
       anchor. If any table fill fails, keep the previous anchor and return
       the error. Never load the allow-list rule over an empty or partial
       allow table, which would block the whole WAN.
-- [ ] Skip unchanged tables: keep a content hash per table in memory and
+- [x] Skip unchanged tables: keep a content hash per table in memory and
       only re-push on change (rule edits that don't change membership, and
       DB refreshes with the same data, cost nothing).
-- [ ] Capacity: before filling, compare the plan's entry count plus
+- [x] Capacity: before filling, compare the plan's entry count plus
       threat-feed and other table usage with the `table-entries` limit. The
       pf-tuning render (Settings → System) sets
       `set limit table-entries = max(200k, need * 1.25)`, reloads tuning
       first and enforces a memory ceiling (Validation error naming the cost
       when exceeded). Check sudoers covers any new pfctl form
       (`pfctl_sudoers_covers_invocations`).
-- [ ] Legacy cleanup: flush the old per-country `geoip_xx` tables once.
-- [ ] Existing connections: when the block set grows, read `pfctl -ss`,
+- [x] Legacy cleanup: flush the old per-country `geoip_xx` tables once.
+- [x] Existing connections: when the block set grows, read `pfctl -ss`,
       check the remote addresses against the compiled ranges in memory
       (binary search), and kill matching states with `pfctl -k src -k dst`
       (already granted). Bounded and logged.
-- [ ] Lockout guard: if the requesting client's IP (X-Forwarded-For)
+- [x] Lockout guard: if the requesting client's IP (X-Forwarded-For)
       would be blocked by the new policy, the API returns 409 unless
       `confirm_lockout: true`.
-- [ ] Update `verify_applied` and the background re-apply fingerprint
+- [x] Update `verify_applied` and the background re-apply fingerprint
       (include `direction`).
+- [x] Lockout guard: engine side (`check_candidate`) done here; the 409 /
+      `confirm_lockout` wiring lands with the API in Phase 4.
+- [x] Applies are serialised (mutex); identical anchor reloads are
+      skipped too (a reload zeroes pf's counters); `verify_applied`
+      mismatch clears the remembered state.
+- [x] Blocked-traffic counters (Mack, mid-phase): pf label counters per
+      rule (`pfctl -a aifw* -sl`, new sudoers grant — the restart driver
+      refreshes sudoers on update). pf zeroes them on every anchor reload
+      and reboot, so totals are banked: held in RAM (UI polls never hit
+      the DB), checkpointed to geoip_config once a minute by the
+      background loop and on reset. Inbound = block-in + allow-list.
+- [x] `pfctl -k src -k dst` via new `PfBackend::kill_states_between`,
+      capped at 1000 pairs per apply.
 
 ## Phase 4 — API and CLI
 - [ ] Rules CRUD carries `direction`; errors go through `engine_error`.
