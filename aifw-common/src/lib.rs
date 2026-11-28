@@ -23,6 +23,8 @@ pub mod cluster_events;
 pub mod error;
 /// Geo-IP types: country codes, per-country rules, GeoLite2 CSV parsing, CIDR aggregation
 pub mod geoip;
+/// Geo-IP policy compiler: merged block / allow-list tables and the anchor's rules (#735)
+pub mod geoip_policy;
 /// High-availability types: CARP VIPs, pfsync, cluster nodes, health checks
 pub mod ha;
 /// Intrusion detection types: config, rulesets, rules, alerts, suppressions
@@ -61,9 +63,10 @@ pub use alias::{Alias, AliasType};
 pub use cluster_events::{ClusterEvent, ClusterEventBus};
 pub use error::{AifwError, Result};
 pub use geoip::{
-    CountryCode, GeoIpAction, GeoIpDbConfig, GeoIpEntry, GeoIpLookupResult, GeoIpRule,
-    GeoIpRuleStatus,
+    CountryCode, GeoIpAction, GeoIpDbConfig, GeoIpDirection, GeoIpEntry, GeoIpLookupResult,
+    GeoIpRule, GeoIpRuleStatus,
 };
+pub use geoip_policy::{GeoIpMode, GeoIpPlan};
 pub use ha::{
     CarpLatencyProfile, CarpStatus, CarpTiming, CarpVip, ClusterNode, ClusterRole, ConfigSnapshot,
     HealthCheck, HealthCheckType, NodeHealth, PfsyncConfig,

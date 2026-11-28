@@ -74,43 +74,242 @@ async fn test_geoip_country_cidrs() {
     assert!(cidrs_unknown.is_empty());
 }
 
-#[tokio::test]
-async fn test_geoip_apply_rules() {
+/// Engine over a mock pf with a tiny RU / KP / US / CN database and,
+/// optionally, `em0` holding the WAN role.
+async fn policy_engine(wan: bool) -> (crate::geoip::GeoIpEngine, Arc<aifw_pf::PfMock>) {
     let db = Database::new_in_memory().await.unwrap();
     let mock = Arc::new(aifw_pf::PfMock::new());
     let pf: Arc<dyn PfBackend> = mock.clone();
     let engine = crate::geoip::GeoIpEngine::new(db.pool().clone(), pf);
     engine.migrate().await.unwrap();
-
-    engine
-        .add(GeoIpRule::new(
-            CountryCode::new("RU").unwrap(),
-            GeoIpAction::Block,
-        ))
+    if wan {
+        sqlx::query(aifw_common::schemas::INTERFACE_ROLES_CREATE)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO interface_roles (interface_name, role, updated_at) VALUES ('em0', 'WAN', 'now'), ('em1', 'LAN', 'now')",
+        )
+        .execute(db.pool())
         .await
         .unwrap();
+    }
+    let blocks = "network,geoname_id,registered_country_geoname_id\n\
+                  5.0.0.0/24,1,1\n5.0.1.0/24,2,2\n8.8.8.0/24,3,3\n1.0.0.0/24,4,4\n";
+    let locations = "geoname_id,locale_code,continent_code,continent_name,country_iso_code\n\
+                     1,en,EU,Europe,RU\n2,en,AS,Asia,KP\n3,en,NA,North America,US\n4,en,AS,Asia,CN\n";
+    engine.load_database(blocks, locations).await.unwrap();
+    (engine, mock)
+}
 
+fn rule(cc: &str, action: GeoIpAction, direction: GeoIpDirection) -> GeoIpRule {
+    let mut r = GeoIpRule::new(CountryCode::new(cc).unwrap(), action);
+    r.direction = direction;
+    r
+}
+
+#[tokio::test]
+async fn test_geoip_apply_merges_blocks_into_one_wan_rule() {
+    let (engine, mock) = policy_engine(true).await;
     engine
-        .add(GeoIpRule::new(
-            CountryCode::new("US").unwrap(),
-            GeoIpAction::Allow,
-        ))
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
         .await
         .unwrap();
-
+    engine
+        .add(rule("KP", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
     engine.apply_rules().await.unwrap();
 
     let pf_rules = mock.get_rules("aifw-geoip").await.unwrap();
     assert_eq!(
-        pf_rules.len(),
-        2,
-        "rules only — no table lines in the anchor (#704)"
+        pf_rules,
+        vec!["block drop in quick on em0 from <aifw_geoip_block_in> label \"geoip-block-in\""],
+        "one rule for every blocked country, WAN only, no table lines (#704)"
     );
-    assert!(pf_rules.iter().all(|r| !r.starts_with("table")));
-    assert!(pf_rules.iter().any(|r| r.contains("geoip_ru")));
-    assert!(pf_rules.iter().any(|r| r.contains("geoip_us")));
-    assert!(pf_rules.iter().any(|r| r.contains("block drop")));
-    assert!(pf_rules.iter().any(|r| r.contains("pass")));
+    // RU 5.0.0.0/24 + KP 5.0.1.0/24 aggregate into one /23.
+    assert_eq!(
+        mock.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    engine.verify_applied().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_geoip_allow_is_an_allowlist_never_a_pass() {
+    let (engine, mock) = policy_engine(true).await;
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::Both))
+        .await
+        .unwrap();
+    engine
+        .add(rule("US", GeoIpAction::Allow, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+
+    let pf_rules = mock.get_rules("aifw-geoip").await.unwrap();
+    assert_eq!(pf_rules.len(), 3);
+    assert!(
+        pf_rules.iter().all(|r| r.starts_with("block ")),
+        "{pf_rules:?}"
+    );
+    assert!(
+        pf_rules
+            .iter()
+            .any(|r| r.contains("from ! <aifw_geoip_allow_in>"))
+    );
+    assert!(
+        pf_rules
+            .iter()
+            .any(|r| r.starts_with("block return out quick on em0 to <aifw_geoip_block_out>"))
+    );
+    // The mock tracks addresses only; prefixes are covered by the
+    // compiler tests in aifw-common.
+    let allow = mock.get_table_entries("aifw_geoip_allow_in").await.unwrap();
+    assert!(
+        allow.iter().any(|e| e.addr.to_string() == "8.8.8.0"),
+        "{allow:?}"
+    );
+    assert!(
+        allow.iter().any(|e| e.addr.to_string() == "10.0.0.0"),
+        "bypass ranges: {allow:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_geoip_validation_rules() {
+    let (engine, _) = policy_engine(false).await;
+    // Allow-list entries are inbound only.
+    let err = engine
+        .add(rule("US", GeoIpAction::Allow, GeoIpDirection::Out))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AifwError::Validation(_)), "{err}");
+    // One rule per country.
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    let err = engine
+        .add(rule("RU", GeoIpAction::Allow, GeoIpDirection::In))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AifwError::Validation(_)), "{err}");
+    // Updating a rule doesn't conflict with itself, and direction persists.
+    let mut ru = engine.list().await.unwrap().remove(0);
+    ru.direction = GeoIpDirection::Both;
+    engine.update(&ru).await.unwrap();
+    assert_eq!(
+        engine.get(ru.id).await.unwrap().direction,
+        GeoIpDirection::Both
+    );
+}
+
+#[tokio::test]
+async fn test_geoip_without_wan_role_applies_everywhere() {
+    let (engine, mock) = policy_engine(false).await;
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+    let pf_rules = mock.get_rules("aifw-geoip").await.unwrap();
+    assert_eq!(pf_rules.len(), 1);
+    assert!(pf_rules[0].starts_with("block drop in quick from <aifw_geoip_block_in>"));
+}
+
+/// The allow-list rule must never be live over an allow table that doesn't
+/// hold its content: that would drop every inbound WAN packet.
+#[tokio::test]
+async fn test_geoip_failed_table_fill_keeps_previous_anchor() {
+    let (engine, mock) = policy_engine(true).await;
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+    let before = mock.get_rules("aifw-geoip").await.unwrap();
+
+    engine
+        .add(rule("US", GeoIpAction::Allow, GeoIpDirection::In))
+        .await
+        .unwrap();
+    mock.fail_op("replace_table_entries").await;
+    assert!(engine.apply_rules().await.is_err());
+    assert_eq!(mock.get_rules("aifw-geoip").await.unwrap(), before);
+    assert!(
+        mock.get_table_entries("aifw_geoip_allow_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Turning allow-list mode off empties the allow table only after the
+/// anchor without the allow-list rule is in place.
+#[tokio::test]
+async fn test_geoip_allow_table_emptied_only_after_anchor_reload() {
+    let (engine, mock) = policy_engine(true).await;
+    let us = rule("US", GeoIpAction::Allow, GeoIpDirection::In);
+    let us_id = us.id;
+    engine.add(us).await.unwrap();
+    engine
+        .add(rule("RU", GeoIpAction::Block, GeoIpDirection::In))
+        .await
+        .unwrap();
+    engine.apply_rules().await.unwrap();
+
+    engine.delete(us_id).await.unwrap();
+    mock.fail_op("load_rules").await;
+    assert!(engine.apply_rules().await.is_err());
+    // Old allow-list rule still loaded → its table must still be full.
+    assert!(
+        !mock
+            .get_table_entries("aifw_geoip_allow_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    mock.clear_fail("load_rules").await;
+    engine.apply_rules().await.unwrap();
+    assert!(
+        mock.get_table_entries("aifw_geoip_allow_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(mock.get_rules("aifw-geoip").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_geoip_direction_column_added_to_existing_table() {
+    let db = Database::new_in_memory().await.unwrap();
+    // A pre-#735 table with a row in it.
+    sqlx::query(
+        "CREATE TABLE geoip_rules (id TEXT PRIMARY KEY, country TEXT NOT NULL, action TEXT NOT NULL, \
+         label TEXT, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO geoip_rules VALUES ('00000000-0000-0000-0000-000000000001', 'RU', 'block', NULL, 'active', \
+         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = crate::geoip::GeoIpEngine::new(db.pool().clone(), pf);
+    engine.migrate().await.unwrap();
+    engine.migrate().await.unwrap();
+    let rules = engine.list().await.unwrap();
+    assert_eq!(rules[0].direction, GeoIpDirection::In);
 }
 
 const BLOCKS_V4: &str = "network,geoname_id,registered_country_geoname_id\n\
@@ -191,8 +390,14 @@ async fn import_archive_installs_files_and_fills_root_tables() {
     engine.apply_rules().await.unwrap();
     let views = engine.list_views().await.unwrap();
     assert_eq!(views[0].cidr_count, 2);
-    assert_eq!(views[0].table, "geoip_cn");
-    assert_eq!(mock.get_table_entries("geoip_cn").await.unwrap().len(), 2);
+    assert_eq!(views[0].table, "aifw_geoip_block_in");
+    assert_eq!(
+        mock.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(mock.get_rules("aifw-geoip").await.unwrap().len(), 1);
     let st = engine.status().await.unwrap();
     assert!(st.loaded);
@@ -203,7 +408,12 @@ async fn import_archive_installs_files_and_fills_root_tables() {
     let id = views[0].rule.id;
     engine.delete(id).await.unwrap();
     engine.apply_rules().await.unwrap();
-    assert!(mock.get_table_entries("geoip_cn").await.unwrap().is_empty());
+    assert!(
+        mock.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(mock.get_rules("aifw-geoip").await.unwrap().is_empty());
 }
 

@@ -100,7 +100,8 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .json();
     assert_eq!(list["data"][0]["country"], "CN");
     assert_eq!(list["data"][0]["cidr_count"], 0);
-    assert_eq!(list["data"][0]["table"], "geoip_cn");
+    assert_eq!(list["data"][0]["table"], "aifw_geoip_block_in");
+    assert_eq!(list["data"][0]["direction"], "in");
 
     // Upload the CSV release as separate files.
     let blocks = "network,geoname_id,registered_country_geoname_id\n\
@@ -133,10 +134,20 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .await
         .json();
     assert_eq!(list["data"][0]["cidr_count"], 1);
-    assert_eq!(pf.get_table_entries("geoip_cn").await.unwrap().len(), 1);
+    assert_eq!(
+        pf.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let anchor = pf.get_rules("aifw-geoip").await.unwrap();
     assert_eq!(anchor.len(), 1);
-    assert!(anchor[0].starts_with("block drop in quick from <geoip_cn>"));
+    assert!(
+        anchor[0].starts_with("block drop in quick")
+            && anchor[0].contains("from <aifw_geoip_block_in>"),
+        "{anchor:?}"
+    );
 
     // Settings: a key is stored but never returned; a bad key is refused.
     let st: Value = server
@@ -192,13 +203,26 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .json();
     assert_eq!(st["cidrs"], 1);
 
+    // A second rule for the same country is refused (#735).
+    server
+        .post("/api/v1/geoip")
+        .authorization_bearer(&token)
+        .json(&json!({"country": "CN", "action": "allow"}))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
     // Deleting the rule empties the table and the anchor.
     server
         .delete(&format!("/api/v1/geoip/{id}"))
         .authorization_bearer(&token)
         .await
         .assert_status_ok();
-    assert!(pf.get_table_entries("geoip_cn").await.unwrap().is_empty());
+    assert!(
+        pf.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(pf.get_rules("aifw-geoip").await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

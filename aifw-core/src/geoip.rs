@@ -1,5 +1,7 @@
+use aifw_common::geoip_policy::{self, GeoIpPlan};
 use aifw_common::{
-    AifwError, CountryCode, GeoIpAction, GeoIpLookupResult, GeoIpRule, GeoIpRuleStatus, Result,
+    AifwError, CountryCode, GeoIpAction, GeoIpDirection, GeoIpLookupResult, GeoIpRule,
+    GeoIpRuleStatus, Result,
 };
 use aifw_pf::PfBackend;
 use arc_swap::ArcSwap;
@@ -91,7 +93,7 @@ pub struct GeoIpRuleView {
     /// The stored rule
     #[serde(flatten)]
     pub rule: GeoIpRule,
-    /// pf table the rule reads
+    /// Merged pf table(s) the rule's networks go into, comma-separated
     pub table: String,
     /// CIDRs the loaded database holds for this country (0 = nothing to
     /// block until the database is loaded or the code is unknown)
@@ -123,8 +125,9 @@ impl GeoIpIndex {
 }
 
 /// Country-based blocking engine. Rules live in the `geoip_rules` /
-/// `geoip_config` SQLite tables; country CIDR sets populate pf tables under
-/// the `aifw-geoip` anchor. IP-to-country lookups hit a lock-free in-memory
+/// `geoip_config` SQLite tables and compile (`geoip_policy`) into three
+/// merged root pf tables plus at most three block rules in the
+/// `aifw-geoip` anchor. IP-to-country lookups hit a lock-free in-memory
 /// longest-prefix-match index that reloads swap in atomically.
 pub struct GeoIpEngine {
     pool: SqlitePool,
@@ -171,6 +174,15 @@ impl GeoIpEngine {
         .execute(&self.pool)
         .await?;
 
+        // #735: block direction; rows written before it were inbound-only.
+        crate::schema::add_column_if_missing(
+            &self.pool,
+            "geoip_rules",
+            "direction",
+            "TEXT NOT NULL DEFAULT 'in'",
+        )
+        .await?;
+
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS geoip_config (
@@ -191,6 +203,7 @@ impl GeoIpEngine {
     /// until the geo-IP rules are next applied
     pub async fn add(&self, rule: GeoIpRule) -> Result<GeoIpRule> {
         Self::validate(&rule)?;
+        Self::check_conflicts(&rule, &self.list().await?)?;
         Self::insert_rule_on(&self.pool, &rule).await?;
         tracing::info!(id = %rule.id, country = %rule.country, action = %rule.action, "geo-ip rule added");
         Ok(rule)
@@ -204,13 +217,14 @@ impl GeoIpEngine {
     {
         sqlx::query(
             r#"
-            INSERT INTO geoip_rules (id, country, action, label, status, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO geoip_rules (id, country, action, direction, label, status, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
         )
         .bind(rule.id.to_string())
         .bind(&rule.country.0)
         .bind(rule.action.to_string())
+        .bind(rule.direction.to_string())
         .bind(rule.label.as_deref())
         .bind(match rule.status {
             GeoIpRuleStatus::Active => "active",
@@ -246,7 +260,8 @@ impl GeoIpEngine {
     }
 
     /// Field checks every write path shares (#194): the country code must
-    /// be a real ISO 3166-1 alpha-2 code and the label must be pf-safe.
+    /// be a real ISO 3166-1 alpha-2 code, the label must be safe to log
+    /// and show, and an allow-list rule must be inbound (#735).
     pub fn validate(rule: &GeoIpRule) -> Result<()> {
         // Re-run the shape check even for values built from the type — a
         // deserialised snapshot can carry anything.
@@ -254,18 +269,43 @@ impl GeoIpEngine {
         if let Some(label) = rule.label.as_deref() {
             crate::validation::validate_label(label)?;
         }
+        if !geoip_policy::direction_allowed(rule.action, rule.direction) {
+            return Err(AifwError::Validation(format!(
+                "allow-list rules are inbound only (got direction {})",
+                rule.direction
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks against the other stored rules: one rule per country, so a
+    /// country can't be both allowed and blocked (the block would silently
+    /// win) and duplicates can't pile up. `existing` may contain `rule`
+    /// itself (update), which is skipped by id.
+    pub fn check_conflicts(rule: &GeoIpRule, existing: &[GeoIpRule]) -> Result<()> {
+        if let Some(other) = existing
+            .iter()
+            .find(|o| o.id != rule.id && o.country == rule.country)
+        {
+            return Err(AifwError::Validation(format!(
+                "{} already has a geo-ip rule ({} {}); edit that rule instead",
+                rule.country, other.action, other.direction
+            )));
+        }
         Ok(())
     }
 
     /// Update a geo-IP rule row. Fails with `NotFound` for an unknown id
     pub async fn update(&self, rule: &GeoIpRule) -> Result<()> {
         Self::validate(rule)?;
+        Self::check_conflicts(rule, &self.list().await?)?;
         let result = sqlx::query(
-            r#"UPDATE geoip_rules SET country = ?2, action = ?3, label = ?4, status = ?5, updated_at = ?6 WHERE id = ?1"#,
+            r#"UPDATE geoip_rules SET country = ?2, action = ?3, direction = ?4, label = ?5, status = ?6, updated_at = ?7 WHERE id = ?1"#,
         )
         .bind(rule.id.to_string())
         .bind(&rule.country.0)
         .bind(rule.action.to_string())
+        .bind(rule.direction.to_string())
         .bind(rule.label.as_deref())
         .bind(match rule.status {
             GeoIpRuleStatus::Active => "active",
@@ -285,9 +325,8 @@ impl GeoIpEngine {
     }
 
     /// Delete a geo-IP rule row. Fails with `NotFound` for an unknown id.
-    /// The country's pf table is emptied unless another rule still uses it.
+    /// pf changes on the next [`Self::apply_rules`].
     pub async fn delete(&self, id: Uuid) -> Result<()> {
-        let rule = self.get(id).await?;
         let result = sqlx::query("DELETE FROM geoip_rules WHERE id = ?1")
             .bind(id.to_string())
             .execute(&self.pool)
@@ -296,14 +335,6 @@ impl GeoIpEngine {
             return Err(AifwError::NotFound(format!("geo-ip rule {id} not found")));
         }
         tracing::info!(%id, "geo-ip rule deleted");
-        let still_used = self
-            .list()
-            .await?
-            .iter()
-            .any(|r| r.country == rule.country && r.status == GeoIpRuleStatus::Active);
-        if !still_used && let Err(e) = self.pf.flush_table(&rule.table_name()).await {
-            tracing::warn!(table = %rule.table_name(), error = %e, "geo-ip table flush failed");
-        }
         Ok(())
     }
 
@@ -724,71 +755,152 @@ impl GeoIpEngine {
             .await?
             .into_iter()
             .map(|rule| GeoIpRuleView {
-                table: rule.table_name(),
+                table: rule_tables(&rule).join(","),
                 cidr_count: index.by_country.get(&rule.country.0).map_or(0, Vec::len),
                 rule,
             })
             .collect())
     }
 
-    /// Cheap change marker for the rules table, so a background loop can
-    /// re-apply when the CLI or a restore wrote rules behind the API's back.
+    /// Cheap change marker for everything the compiled policy depends on
+    /// besides the database: the rules table plus the WAN interfaces and
+    /// their subnets, so the background loop re-applies when the CLI or a
+    /// restore wrote rules behind the API's back, an interface's role
+    /// changes, or the WAN is renumbered (DHCP).
     pub async fn rules_fingerprint(&self) -> Result<String> {
         let row: (i64, Option<String>) =
             sqlx::query_as("SELECT COUNT(*), MAX(updated_at) FROM geoip_rules")
                 .fetch_one(&self.pool)
                 .await?;
-        Ok(format!("{}:{}", row.0, row.1.unwrap_or_default()))
+        let wan = self.wan_interfaces().await;
+        let subnets = interface_subnets(&wan);
+        Ok(format!(
+            "{}:{}|{}|{:?}",
+            row.0,
+            row.1.unwrap_or_default(),
+            wan.join(","),
+            subnets
+        ))
     }
 
-    // --- Apply to pf ---
-
-    /// Apply geo-ip rules: fill one root pf table per active country and
-    /// load the block/allow rules into the anchor. Tables of disabled
-    /// rules are emptied. The anchor never defines the tables itself (#704).
-    pub async fn apply_rules(&self) -> Result<()> {
-        let rules = self.list().await?;
-        let mut pf_lines = Vec::new();
-        let mut filled: Vec<String> = Vec::new();
-
-        for rule in rules.iter().filter(|r| r.status == GeoIpRuleStatus::Active) {
-            let table = rule.table_name();
-            if !filled.contains(&table) {
-                // Bulk-populate the root table in a single pfctl invocation.
-                // An unknown country or an unloaded database yields an
-                // empty table; the rule still loads and matches nothing.
-                let cidrs = self.get_country_cidrs(&rule.country.0).await;
-                self.pf
-                    .replace_table_entries(&table, &cidrs)
-                    .await
-                    .map_err(|e| AifwError::Pf(e.to_string()))?;
-                filled.push(table);
-            }
-            pf_lines.push(rule.to_pf_rule());
-        }
-        for rule in rules.iter().filter(|r| r.status != GeoIpRuleStatus::Active) {
-            let table = rule.table_name();
-            if !filled.contains(&table)
-                && let Err(e) = self.pf.flush_table(&table).await
-            {
-                tracing::debug!(%table, error = %e, "geo-ip: disabled rule table flush");
-            }
-        }
-
-        tracing::info!(count = pf_lines.len(), "applying geo-ip rules to pf");
-
-        if pf_lines.is_empty() {
-            self.pf
-                .flush_rules(&self.anchor)
+    /// Interfaces geo-IP rules bind to: interfaces with the WAN role plus
+    /// multi-WAN gateway interfaces, sorted and de-duplicated. Empty when
+    /// none is known (the rules then apply on every interface). Names that
+    /// aren't valid interface names are skipped, so nothing from the
+    /// database reaches pf unchecked.
+    pub async fn wan_interfaces(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (what, sql) in [
+            (
+                "interface roles",
+                "SELECT interface_name FROM interface_roles WHERE upper(role) = 'WAN'",
+            ),
+            (
+                "multi-WAN gateways",
+                "SELECT DISTINCT interface FROM multiwan_gateways",
+            ),
+        ] {
+            // Either table may not exist yet (fresh DB, engine-only tests).
+            match sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(&self.pool)
                 .await
-                .map_err(|e| AifwError::Pf(e.to_string()))?;
+            {
+                Ok(rows) => names.extend(rows),
+                Err(e) => tracing::debug!(error = %e, "geo-ip: reading {what} failed"),
+            }
+        }
+        names.retain(|n| match crate::validation::validate_interface_name(n) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(interface = %n, error = %e, "geo-ip: skipping invalid WAN interface name");
+                false
+            }
+        });
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Compile the stored rules against the loaded database (#735).
+    /// Aggregating a large allow-list is CPU work (hundreds of thousands of
+    /// networks), so it runs on the blocking pool.
+    pub async fn plan(&self) -> Result<GeoIpPlan> {
+        let rules = self.list().await?;
+        let wan = self.wan_interfaces().await;
+        let subnets = interface_subnets(&wan);
+        if wan.is_empty() && rules.iter().any(|r| r.status == GeoIpRuleStatus::Active) {
+            tracing::warn!(
+                "geo-ip: no WAN interface known (interface roles / multi-WAN gateways); rules apply on every interface"
+            );
+        }
+        let index = self.index.load_full();
+        tokio::task::spawn_blocking(move || {
+            geoip_policy::compile_policy(
+                &rules,
+                |cc| index.by_country.get(&cc.0).map(Vec::as_slice),
+                &wan,
+                &subnets,
+            )
+        })
+        .await
+        .map_err(|e| AifwError::Other(format!("geo-ip policy compile task failed: {e}")))
+    }
+
+    /// Apply the compiled policy to pf.
+    ///
+    /// Order matters: a rule must never be live over a table that doesn't
+    /// hold its content yet — an allow-list rule over an empty allow table
+    /// would drop every inbound WAN packet. So:
+    /// 1. fill every table the new plan uses (each `-T replace` is atomic);
+    /// 2. load the anchor (or flush it when the plan has no rules);
+    /// 3. only then empty the tables the plan no longer uses.
+    ///
+    /// A failure in step 1 returns before the anchor changes, leaving the
+    /// previous rules in force.
+    pub async fn apply_rules(&self) -> Result<()> {
+        let plan = self.plan().await?;
+        let pf_err = |e: aifw_pf::PfError| AifwError::Pf(e.to_string());
+
+        for (table, entries) in plan.tables() {
+            if !entries.is_empty() {
+                self.pf
+                    .replace_table_entries(table, entries)
+                    .await
+                    .map_err(pf_err)?;
+            }
+        }
+
+        let rules = plan.pf_rules();
+        if rules.is_empty() {
+            self.pf.flush_rules(&self.anchor).await.map_err(pf_err)?;
         } else {
             self.pf
-                .load_rules(&self.anchor, &pf_lines)
+                .load_rules(&self.anchor, &rules)
                 .await
-                .map_err(|e| AifwError::Pf(e.to_string()))?;
+                .map_err(pf_err)?;
         }
 
+        for (table, entries) in plan.tables() {
+            if entries.is_empty()
+                && let Err(e) = self.pf.flush_table(table).await
+            {
+                tracing::debug!(%table, error = %e, "geo-ip: emptying unused table");
+            }
+        }
+
+        if !plan.empty_countries.is_empty() {
+            tracing::warn!(
+                countries = ?plan.empty_countries,
+                "geo-ip: active rules whose country has no networks in the loaded database"
+            );
+        }
+        tracing::info!(
+            mode = ?plan.mode(),
+            rules = rules.len(),
+            entries = plan.entry_count(),
+            wan = ?plan.wan_ifaces,
+            "geo-ip policy applied"
+        );
         Ok(())
     }
 
@@ -798,12 +910,7 @@ impl GeoIpEngine {
     /// loaded rules; emptiness invariant on real pfctl, which re-renders
     /// rules (see `RuleEngine::verify_applied`).
     pub async fn verify_applied(&self) -> Result<()> {
-        let rules = self.list().await?;
-        let expected: Vec<String> = rules
-            .iter()
-            .filter(|r| r.status == GeoIpRuleStatus::Active)
-            .map(GeoIpRule::to_pf_rule)
-            .collect();
+        let expected = self.plan().await?.pf_rules();
         let actual = self
             .pf
             .get_rules(&self.anchor)
@@ -948,18 +1055,78 @@ fn build_ip_network(addr: IpAddr, prefix: u8) -> Option<IpNetwork> {
     }
 }
 
+/// Merged table(s) a rule's networks go into.
+fn rule_tables(rule: &GeoIpRule) -> Vec<&'static str> {
+    match rule.action {
+        GeoIpAction::Allow => vec![geoip_policy::TABLE_ALLOW_IN],
+        GeoIpAction::Block => {
+            let mut t = Vec::new();
+            if rule.direction.inbound() {
+                t.push(geoip_policy::TABLE_BLOCK_IN);
+            }
+            if rule.direction.outbound() {
+                t.push(geoip_policy::TABLE_BLOCK_OUT);
+            }
+            t
+        }
+    }
+}
+
+/// Subnets configured on `ifaces` (IPv4 and global IPv6; link-local is in
+/// the bypass ranges already), as `(address, prefix)` — host bits are
+/// masked off by aggregation. Unknown interfaces contribute nothing.
+fn interface_subnets(ifaces: &[String]) -> Vec<(IpAddr, u8)> {
+    if ifaces.is_empty() {
+        return Vec::new();
+    }
+    let addrs = match nix::ifaddrs::getifaddrs() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(error = %e, "geo-ip: could not list interface addresses");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for ifa in addrs {
+        if !ifaces.contains(&ifa.interface_name) {
+            continue;
+        }
+        let (Some(addr), Some(mask)) = (ifa.address, ifa.netmask) else {
+            continue;
+        };
+        let pair = if let (Some(a), Some(m)) = (addr.as_sockaddr_in(), mask.as_sockaddr_in()) {
+            Some((IpAddr::V4(a.ip()), u32::from(m.ip()).count_ones()))
+        } else if let (Some(a), Some(m)) = (addr.as_sockaddr_in6(), mask.as_sockaddr_in6()) {
+            let ip = a.ip();
+            (!ip.is_unicast_link_local()).then(|| (IpAddr::V6(ip), u128::from(m.ip()).count_ones()))
+        } else {
+            None
+        };
+        if let Some((ip, prefix)) = pair
+            && let Ok(prefix) = u8::try_from(prefix)
+        {
+            out.push((ip, prefix));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 // --- Row types ---
 
 /// Explicit column list for `GeoIpRuleRow` selects, in schema order. Replaces
 /// `SELECT *` which triggers a sqlx-sqlite column-count panic and blocks
 /// column pruning (#348).
-const GEOIP_RULE_COLUMNS: &str = "id, country, action, label, status, created_at, updated_at";
+const GEOIP_RULE_COLUMNS: &str =
+    "id, country, action, direction, label, status, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct GeoIpRuleRow {
     id: String,
     country: String,
     action: String,
+    direction: String,
     label: Option<String>,
     status: String,
     created_at: String,
@@ -973,6 +1140,7 @@ impl GeoIpRuleRow {
                 .map_err(|e| AifwError::Database(format!("invalid uuid: {e}")))?,
             country: CountryCode(self.country),
             action: GeoIpAction::parse(&self.action)?,
+            direction: GeoIpDirection::parse(&self.direction)?,
             label: self.label,
             status: match self.status.as_str() {
                 "active" => GeoIpRuleStatus::Active,

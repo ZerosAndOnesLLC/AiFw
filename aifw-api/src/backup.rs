@@ -785,6 +785,7 @@ pub(crate) async fn build_current_config(state: &AppState) -> Result<FirewallCon
                 id: g.id.to_string(),
                 country: g.country.0.clone(),
                 action: g.action,
+                direction: g.direction,
                 label: g.label.clone(),
                 status: g.status,
             })
@@ -2086,6 +2087,12 @@ pub(crate) async fn apply_firewall_config_mode(
         let id = uuid::Uuid::parse_str(&gc.id).unwrap_or_else(|_| uuid::Uuid::new_v4());
         let mut rule = GeoIpRule::new(country, gc.action);
         rule.id = id;
+        // Allow-list entries are inbound-only (#735); normalise rather than
+        // fail a restore over a field the policy ignores anyway.
+        rule.direction = match gc.action {
+            aifw_common::GeoIpAction::Allow => aifw_common::GeoIpDirection::In,
+            aifw_common::GeoIpAction::Block => gc.direction,
+        };
         rule.label = gc.label.clone();
         rule.status = gc.status;
         let country = rule.country.0.clone();

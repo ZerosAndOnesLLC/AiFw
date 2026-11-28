@@ -356,6 +356,17 @@ async fn test_restore_pf_failure_after_commit_rolls_back_cleanly() {
         .await
         .unwrap();
     state.rule_engine.add(any_tcp_rule()).await.unwrap();
+    // CN needs networks in the loaded database, or the compiled policy
+    // has nothing to put in a table (#735).
+    state
+        .geoip_engine
+        .load_database(
+            "network,geoname_id,registered_country_geoname_id\n1.0.1.0/24,1814991,1814991\n",
+            "geoname_id,locale_code,continent_code,continent_name,country_iso_code\n\
+             1814991,en,AS,Asia,CN\n",
+        )
+        .await
+        .unwrap();
     let mock = state
         .pf
         .as_any()
@@ -368,6 +379,7 @@ async fn test_restore_pf_failure_after_commit_rolls_back_cleanly() {
         id: uuid::Uuid::new_v4().to_string(),
         country: "CN".to_string(),
         action: aifw_common::GeoIpAction::Block,
+        direction: aifw_common::GeoIpDirection::In,
         label: None,
         status: aifw_common::GeoIpRuleStatus::Active,
     });

@@ -53,25 +53,24 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
 - [x] aifw-setup test: generated pf.conf uses the new order.
 - [x] Mirror the new order in `freebsd/tests/run-all.sh`; docs/geoip.md
       evaluation-order paragraph.
-- NOTE: with only Phase 1, an existing geo-IP *allow* rule (`pass in quick`)
-  would now pass all traffic from that country ahead of the filter rules.
-  Phase 2 turns allow into an allow-list block; the branch must not ship
-  or deploy before Phase 2 lands.
+- NOTE (resolved in Phase 2): with only Phase 1, an existing geo-IP
+  *allow* rule (`pass in quick`) would have passed all traffic from that
+  country ahead of the filter rules.
 
 ## Phase 2 — Policy model and compiler (aifw-common / aifw-core)
-- [ ] `GeoIpDirection { In, Out, Both }` (default `In`, serde default) and a
+- [x] `GeoIpDirection { In, Out, Both }` (default `In`, serde default) and a
       `direction` column via `add_column_if_missing`. Update restore,
       cluster snapshot and backup row types.
-- [ ] Engine validation: a country can't be both allow and block; allow
+- [x] Engine validation: a country can't be both allow and block; allow
       rules must be `In`; at most one rule per (country, action).
-- [ ] Index fix: when `geoname_id` is empty, fall back to
+- [x] Index fix: when `geoname_id` is empty, fall back to
       `registered_country_geoname_id`. Otherwise allow-list mode would block
       every anycast or unlocated range. Count rows still left without a
       country and expose the number in status.
-- [ ] CIDR aggregation: per address family, sort, drop covered prefixes and
+- [x] CIDR aggregation: per address family, sort, drop covered prefixes and
       merge sibling pairs. Pure function with property tests (the
       aggregated set covers exactly the input set).
-- [ ] Pure `compile_policy(rules, index, wan_ifaces) -> GeoIpPlan` builds 3
+- [x] Pure `compile_policy(rules, index, wan_ifaces) -> GeoIpPlan` builds 3
       merged root tables (never defined in the anchor, #704):
       - `aifw_geoip_block_in`, `aifw_geoip_block_out`
       - `aifw_geoip_allow_in` (allowed countries plus bypass ranges:
@@ -85,8 +84,24 @@ Acceptance testing on dev VMs only, never on the 172.29.69.1 appliance.
       block drop in quick on { $wan } from ! <aifw_geoip_allow_in> label "geoip-allowlist"
       block return out quick on { $wan } to <aifw_geoip_block_out> label "geoip-block-out"
       ```
-- [ ] Unit tests for the compiler: blocklist only, allow-list only, both,
+- [x] Unit tests for the compiler: blocklist only, allow-list only, both,
       outbound, no WAN known, all rules disabled.
+- [x] `apply_rules` / `verify_applied` driven by the compiled plan: fill
+      non-empty tables → load anchor → empty unused tables (an allow-list
+      rule is never live over an empty table; failure tests cover both
+      edges). `rules_fingerprint` covers WAN interfaces + subnets.
+- [x] Backup/restore carries `direction`; restored allow entries are
+      normalised to inbound.
+- [x] Fixed the old aggregator: it mapped IPv4 and IPv6 into one u128
+      space (32.0.0.0/8 "covered" 2000::/8) and never re-cut unaligned
+      unions. Rewritten as range merge + minimal CIDR cut.
+- Real GeoLite2 data (2026-11-28): 1,082,658 rows; aggregating all of
+  them takes ~21 ms. GeoLite2 is already near-minimal per country:
+  US 264,492 → 262,029; RU 25,673 → 25,436. US-only allow-list = 262k
+  entries, already over pf's 200k default — Phase 3 capacity work is
+  required. US+CA+GB allow = 285k merged; 20-country blocklist = 145k.
+- Per-rule labels no longer reach pf (countries share rules); the field
+  stays as an operator note. UI/CLI wording follows in Phases 4–5.
 
 ## Phase 3 — Apply path: capacity, atomicity, states
 - [ ] Apply order: fill tables first (`-T replace` is atomic), then load the

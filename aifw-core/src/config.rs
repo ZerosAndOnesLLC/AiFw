@@ -1,7 +1,7 @@
 use aifw_common::{
-    Action, BandwidthUnit, Direction, GeoIpAction, GeoIpRuleStatus, IpVersion, IpsecMode,
-    IpsecProtocol, NatStatus, NatType, Protocol, QueueStatus, QueueType, RateLimitStatus,
-    RuleStatus, SniAction, StateTracking, TrafficClass,
+    Action, BandwidthUnit, Direction, GeoIpAction, GeoIpDirection, GeoIpRuleStatus, IpVersion,
+    IpsecMode, IpsecProtocol, NatStatus, NatType, Protocol, QueueStatus, QueueType,
+    RateLimitStatus, RuleStatus, SniAction, StateTracking, TrafficClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -723,6 +723,9 @@ pub struct GeoIpEntry {
     pub country: String,
     /// Whether matching countries are allowed or blocked
     pub action: GeoIpAction,
+    /// Traffic a block applies to; absent in backups taken before #735
+    #[serde(default)]
+    pub direction: GeoIpDirection,
     /// Optional human-readable label
     pub label: Option<String>,
     /// Whether the entry is enforced
