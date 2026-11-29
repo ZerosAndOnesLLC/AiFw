@@ -47,6 +47,8 @@ pub const READ_ONLY_PATHS: &[&str] = &[
     "queue status",
     "geoip list",
     "geoip lookup",
+    "geoip policy",
+    "geoip check",
     "routes list",
     "routes system",
     "dns list",

@@ -13,7 +13,7 @@ pub const FILTER: &str = "aifw";
 pub const NAT: &str = "aifw-nat";
 /// WireGuard / IPsec pass rules (`VpnEngine`).
 pub const VPN: &str = "aifw-vpn";
-/// Geo-IP allow/block rules + tables (`GeoIpEngine`).
+/// Geo-IP block / allow-list rules (`GeoIpEngine`); tables live at root.
 pub const GEOIP: &str = "aifw-geoip";
 /// CARP / pfsync pass rules (`ClusterEngine`).
 pub const HA: &str = "aifw-ha";
@@ -34,14 +34,23 @@ pub const RATELIMIT_SUFFIX: &str = "-ratelimit";
 pub const RATELIMIT: &str = "aifw-ratelimit";
 
 /// Filter-class anchors `pf.conf` must hook (`anchor "…"`), in evaluation
-/// order: plugin `block quick` rules first (threat-feed drops must win over
-/// multi-WAN `pass quick` policy routes), then multi-WAN so route-to /
-/// rtable decisions exist before general filtering, then the base ruleset
-/// and the per-domain anchors. `NAT`
-/// additionally needs `nat-anchor`/`rdr-anchor` hooks. `aifw-setup` writes
-/// this list; the API/daemon heal missing hooks from it.
+/// order. AiFw anchors decide packets with `quick` rules, and the base
+/// ruleset (`FILTER`) ends in a catch-all `block … quick`, so **an anchor
+/// hooked after `FILTER` only ever sees what `FILTER` let fall through —
+/// in practice nothing** (#735). Anchors that exist to *block* must
+/// therefore come before every anchor holding `pass quick` rules:
+///
+/// 1. `PLUGINS` — threat-feed and plugin drops.
+/// 2. `GEOIP` — country blocks / allow-list (block-only rules).
+/// 3. Multi-WAN (`PBR`, `MWAN_LEAK`, `MWAN_REPLY`) — route-to / reply-to
+///    decisions, made with `pass quick`, before general filtering.
+/// 4. `FILTER`, then the per-domain anchors.
+///
+/// `NAT` additionally needs `nat-anchor`/`rdr-anchor` hooks. `aifw-setup`
+/// writes this list; the API heals missing hooks and reorders existing
+/// ones from it (`aifw-api/src/pf_conf_patch.rs`).
 pub const FILTER_HOOKS: &[&str] = &[
-    PLUGINS, PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, RATELIMIT, VPN, GEOIP, TLS, HA,
+    PLUGINS, GEOIP, PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, RATELIMIT, VPN, TLS, HA,
 ];
 
 /// Rate-limit anchor derived from a filter anchor.
@@ -67,5 +76,26 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), FILTER_HOOKS.len(), "duplicate anchor names");
+    }
+
+    /// #735: block-only anchors must be evaluated before any anchor whose
+    /// `pass quick` rules would decide the packet first.
+    #[test]
+    fn blocking_anchors_precede_pass_quick_anchors() {
+        let pos = |a: &str| {
+            FILTER_HOOKS
+                .iter()
+                .position(|h| *h == a)
+                .unwrap_or_else(|| panic!("{a} missing from FILTER_HOOKS"))
+        };
+        assert_eq!(pos(PLUGINS), 0, "plugin drops must run first");
+        for pass_quick in [
+            PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, RATELIMIT, VPN, TLS, HA,
+        ] {
+            assert!(
+                pos(GEOIP) < pos(pass_quick),
+                "{GEOIP} must be hooked before {pass_quick}"
+            );
+        }
     }
 }

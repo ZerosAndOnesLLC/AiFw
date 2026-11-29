@@ -1320,14 +1320,16 @@ async fn ensure_rc_services_enabled() {
 #[cfg(not(target_os = "freebsd"))]
 async fn ensure_rc_services_enabled() {}
 
-/// Ensure AiFw anchor hooks are present in /usr/local/etc/aifw/pf.conf.aifw.
+/// Ensure AiFw anchor hooks in /usr/local/etc/aifw/pf.conf.aifw are present
+/// and in evaluation order.
 ///
 /// The text transform lives in [`pf_conf_patch::patch_pf_conf`] (pure,
 /// unit-tested): missing rdr / ND / plugin / multi-WAN / filter-NAT hooks
-/// are inserted line-by-line. The result is committed and pf reloaded
+/// are inserted line-by-line, then the filter hooks are put in
+/// `FILTER_HOOKS` order (#735: geo-IP ahead of the base ruleset). The result is committed and pf reloaded
 /// **only if** `pfctl -nf` validates it first; otherwise the original file
 /// is left untouched with a loud warning.
-async fn ensure_rdr_anchor() {
+async fn ensure_pf_hooks() {
     let pf_path = "/usr/local/etc/aifw/pf.conf.aifw";
     let Ok(content) = tokio::fs::read_to_string(pf_path).await else {
         return;
@@ -1376,10 +1378,10 @@ async fn ensure_rdr_anchor() {
             .output()
             .await;
         if aifw_core::sudo::warn_on_fail("pfctl -f after anchor patch", &res) {
-            info!("Patched pf.conf with missing AiFw anchors and reloaded");
+            info!("Patched pf.conf AiFw anchor hooks (added/reordered) and reloaded");
         } else {
             tracing::warn!(
-                "Patched pf.conf with missing AiFw anchors but reload failed — anchors take effect at next pf reload"
+                "Patched pf.conf AiFw anchor hooks (added/reordered) but reload failed — they take effect at next pf reload"
             );
         }
     } else {
@@ -1709,7 +1711,7 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     // Ensure rdr-anchor exists in pf.conf (required for DNAT/port forwarding)
-    ensure_rdr_anchor().await;
+    ensure_pf_hooks().await;
 
     // Self-heal rc.conf for appliances upgraded from a version that
     // shipped before aifw_ids. Sets the rcvar and starts aifw_ids if it

@@ -201,6 +201,8 @@ pub(crate) fn geoip_read() -> Router<AppState> {
         .route("/api/v1/geoip", get(routes::list_geoip_rules))
         .route("/api/v1/geoip/database", get(routes::get_geoip_database))
         .route("/api/v1/geoip/lookup/{ip}", get(routes::geoip_lookup))
+        .route("/api/v1/geoip/policy", get(routes::get_geoip_policy))
+        .route("/api/v1/geoip/check/{ip}", get(routes::geoip_check))
         .layer(middleware::from_fn(perm_check!(Permission::GeoipRead)))
 }
 
@@ -212,6 +214,11 @@ pub(crate) fn geoip_write() -> Router<AppState> {
             put(routes::update_geoip_rule).delete(routes::delete_geoip_rule),
         )
         .route("/api/v1/geoip/database", put(routes::update_geoip_database))
+        .route(
+            "/api/v1/geoip/traffic/reset",
+            post(routes::reset_geoip_traffic),
+        )
+        .route("/api/v1/geoip/notice", delete(routes::dismiss_geoip_notice))
         .route(
             "/api/v1/geoip/database/refresh",
             post(routes::refresh_geoip_database),

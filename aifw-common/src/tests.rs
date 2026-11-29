@@ -1013,24 +1013,33 @@ mod tests {
     }
 
     #[test]
-    fn test_geoip_rule_pf() {
+    fn test_geoip_rule_defaults_and_legacy_table() {
         let rule = GeoIpRule::new(CountryCode::new("CN").unwrap(), GeoIpAction::Block);
-        assert_eq!(rule.table_name(), "geoip_cn");
-        let pf = rule.to_pf_rule();
-        assert!(pf.contains("block drop in quick from <geoip_cn>"));
-        assert!(
-            !pf.starts_with("table"),
-            "anchor must not define the table (#704)"
-        );
+        assert_eq!(rule.direction, GeoIpDirection::In);
+        assert_eq!(rule.legacy_table_name(), "geoip_cn");
     }
 
     #[test]
-    fn test_geoip_rule_allow() {
-        let mut rule = GeoIpRule::new(CountryCode::new("US").unwrap(), GeoIpAction::Allow);
-        rule.label = Some("us-traffic".to_string());
-        let pf = rule.to_pf_rule();
-        assert!(pf.contains("pass in quick from <geoip_us>"));
-        assert!(pf.contains("us-traffic"));
+    fn test_geoip_rule_without_direction_deserialises_inbound() {
+        // Snapshots and backups written before #735 have no `direction`.
+        let json = r#"{"id":"00000000-0000-0000-0000-000000000001","country":"RU",
+            "action":"block","label":null,"status":"active",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#;
+        let rule: GeoIpRule = serde_json::from_str(json).unwrap();
+        assert_eq!(rule.direction, GeoIpDirection::In);
+    }
+
+    #[test]
+    fn test_geoip_direction_parse() {
+        assert_eq!(GeoIpDirection::parse("in").unwrap(), GeoIpDirection::In);
+        assert_eq!(
+            GeoIpDirection::parse("Outbound").unwrap(),
+            GeoIpDirection::Out
+        );
+        assert_eq!(GeoIpDirection::parse("both").unwrap(), GeoIpDirection::Both);
+        assert!(GeoIpDirection::parse("sideways").is_err());
+        assert!(GeoIpDirection::Both.inbound() && GeoIpDirection::Both.outbound());
+        assert!(!GeoIpDirection::Out.inbound());
     }
 
     #[test]
@@ -1092,9 +1101,396 @@ mod tests {
                        1.0.1.0/33x,1814991,1814991\n\
                        2001:db8::/32,1814991,1814991\n";
         let rows: Vec<_> = geolite2_blocks(blocks).collect();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, 32);
-        assert_eq!(rows[0].2, 1814991);
+        // The unlocated row falls back to its registered country (#735).
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].1, rows[0].2), (24, 2077456));
+        assert_eq!((rows[1].1, rows[1].2), (32, 1814991));
+    }
+
+    #[test]
+    fn test_geolite2_blocks_offers_registered_country_as_second_choice() {
+        let blocks = "network,geoname_id,registered_country_geoname_id\n\
+                       1.0.0.0/24,6255148,2921044\n\
+                       1.0.1.0/24,2921044,2921044\n";
+        let rows: Vec<_> = geolite2_blocks(blocks).collect();
+        assert_eq!((rows[0].2, rows[0].3), (6255148, Some(2921044)));
+        assert_eq!(rows[1].3, None, "no second choice when it's the same id");
+    }
+
+    #[test]
+    fn test_geolite2_blocks_skips_rows_with_no_country_at_all() {
+        let blocks = "network,geoname_id,registered_country_geoname_id\n\
+                       1.0.0.0/24,,\n\
+                       1.0.1.0/24,,,\n";
+        assert_eq!(geolite2_blocks(blocks).count(), 0);
+    }
+
+    // --- CIDR aggregation properties (#735) ---
+
+    /// Deterministic pseudo-random generator (no extra test crates).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+    }
+
+    /// Inclusive (start, end) ranges covered by `cidrs`, for one family.
+    fn covered(cidrs: &[(IpAddr, u8)], v4: bool) -> Vec<(u128, u128)> {
+        let mut r: Vec<(u128, u128)> = cidrs
+            .iter()
+            .filter(|(ip, _)| ip.is_ipv4() == v4)
+            .map(|(ip, p)| {
+                let (val, width) = match ip {
+                    IpAddr::V4(a) => (u128::from(u32::from(*a)), 32u32),
+                    IpAddr::V6(a) => (u128::from(*a), 128u32),
+                };
+                let host = width - u32::from(*p);
+                let m = if host == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << host) - 1
+                };
+                (val & !m, (val & !m) | m)
+            })
+            .collect();
+        r.sort_unstable();
+        let mut out: Vec<(u128, u128)> = Vec::new();
+        for (s, e) in r {
+            if let Some(l) = out.last_mut()
+                && (s <= l.1 || s - 1 == l.1)
+            {
+                l.1 = l.1.max(e);
+                continue;
+            }
+            out.push((s, e));
+        }
+        out
+    }
+
+    #[test]
+    fn test_cidr_aggregation_covers_exactly_the_input() {
+        let mut rng = Lcg(0x735);
+        for round in 0..200 {
+            let mut input = Vec::new();
+            for _ in 0..(1 + rng.next() % 60) {
+                if rng.next().is_multiple_of(2) {
+                    // Cluster v4 addresses so overlaps and adjacency happen.
+                    let a = 0x0a00_0000u32 | (rng.next() as u32 & 0x0000_ffff);
+                    input.push((IpAddr::V4(Ipv4Addr::from(a)), 16 + (rng.next() % 17) as u8));
+                } else {
+                    let a = (0x2001_0db8u128 << 96) | (u128::from(rng.next()) << 64);
+                    input.push((
+                        IpAddr::V6(std::net::Ipv6Addr::from(a)),
+                        32 + (rng.next() % 49) as u8,
+                    ));
+                }
+            }
+            let out = aggregate_cidrs(input.clone());
+            for v4 in [true, false] {
+                assert_eq!(covered(&out, v4), covered(&input, v4), "round {round}");
+            }
+            // Output blocks are sorted (v4 first) and never overlap.
+            let ranges: Vec<(bool, u128, u128)> = out
+                .iter()
+                .map(|c| {
+                    let r = covered(std::slice::from_ref(c), c.0.is_ipv4())[0];
+                    (!c.0.is_ipv4(), r.0, r.1)
+                })
+                .collect();
+            for w in ranges.windows(2) {
+                assert!(
+                    (w[0].0, w[0].2) < (w[1].0, w[1].1),
+                    "round {round}: overlapping or unsorted output"
+                );
+            }
+            assert_eq!(
+                aggregate_cidrs(out.clone()),
+                out,
+                "round {round}: not a fixed point"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cidr_aggregation_keeps_families_apart() {
+        // 32.0.0.0/8 and 2000::/8 share their top byte; the old aggregator
+        // mapped both into one u128 space and dropped the IPv6 network.
+        let input = vec![
+            (IpAddr::V4(Ipv4Addr::new(32, 0, 0, 0)), 8),
+            (IpAddr::V6("2000::".parse().unwrap()), 8),
+        ];
+        let out = aggregate_cidrs(input);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].0.is_ipv4() && out[1].0.is_ipv6());
+    }
+
+    #[test]
+    fn test_cidr_aggregation_recuts_unaligned_unions() {
+        // .1.0/24 + .2.0/24 is not one CIDR; .1.0/24 + .2.0/23 → /24 + /23.
+        let out = aggregate_cidrs(vec![
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 1, 0)), 24),
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 2, 0)), 23),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(10, 0, 1, 0)), 24),
+                (IpAddr::V4(Ipv4Addr::new(10, 0, 2, 0)), 23),
+            ]
+        );
+        // The whole space round-trips.
+        let all = aggregate_cidrs(vec![
+            (IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1),
+            (IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1),
+            (IpAddr::V6("::".parse().unwrap()), 0),
+        ]);
+        assert_eq!(
+            all,
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0),
+                (IpAddr::V6("::".parse().unwrap()), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cidr_aggregation_drops_bad_prefixes_and_host_bits() {
+        let out = aggregate_cidrs(vec![
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), 24), // host bits set
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 33), // invalid
+        ]);
+        assert_eq!(out, vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24)]);
+    }
+
+    // --- Geo-IP policy compiler (#735) ---
+
+    mod geoip_policy_tests {
+        use super::*;
+        use crate::geoip_policy::*;
+        use std::collections::HashMap;
+
+        fn net(s: &str) -> (IpAddr, u8) {
+            let (ip, p) = s.split_once('/').unwrap();
+            (ip.parse().unwrap(), p.parse().unwrap())
+        }
+
+        fn db() -> HashMap<String, Vec<(IpAddr, u8)>> {
+            HashMap::from([
+                ("RU".to_string(), vec![net("5.0.0.0/24"), net("2a00::/16")]),
+                ("KP".to_string(), vec![net("5.0.1.0/24")]),
+                ("US".to_string(), vec![net("8.8.8.0/24")]),
+                ("CA".to_string(), vec![net("8.8.9.0/24")]),
+            ])
+        }
+
+        fn rule(cc: &str, action: GeoIpAction, dir: GeoIpDirection) -> GeoIpRule {
+            let mut r = GeoIpRule::new(CountryCode::new(cc).unwrap(), action);
+            r.direction = dir;
+            r
+        }
+
+        fn compile(rules: &[GeoIpRule], wan: &[&str]) -> GeoIpPlan {
+            let db = db();
+            let wan: Vec<String> = wan.iter().map(|s| s.to_string()).collect();
+            compile_policy(
+                rules,
+                |cc| db.get(&cc.0).map(Vec::as_slice),
+                &wan,
+                &[net("203.0.113.0/24")],
+            )
+        }
+
+        #[test]
+        fn no_rules_is_off_and_empty() {
+            let plan = compile(&[], &["em0"]);
+            assert_eq!(plan.mode(), GeoIpMode::Off);
+            assert!(plan.pf_rules().is_empty());
+            assert_eq!(plan.entry_count(), 0);
+        }
+
+        #[test]
+        fn blocklist_merges_countries_into_one_table_and_rule() {
+            let plan = compile(
+                &[
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::In),
+                    rule("KP", GeoIpAction::Block, GeoIpDirection::In),
+                ],
+                &["em0"],
+            );
+            assert_eq!(plan.mode(), GeoIpMode::Blocklist);
+            // 5.0.0.0/24 + 5.0.1.0/24 aggregate to one /23.
+            assert_eq!(plan.block_in, vec![net("5.0.0.0/23"), net("2a00::/16")]);
+            assert_eq!(
+                plan.pf_rules(),
+                vec![
+                    "block drop in quick on em0 from <aifw_geoip_block_in> label \"geoip-block-in\""
+                ]
+            );
+            assert!(plan.block_out.is_empty() && plan.allow_in.is_none());
+        }
+
+        #[test]
+        fn rules_never_pass_and_never_define_tables() {
+            let plan = compile(
+                &[
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::Both),
+                    rule("US", GeoIpAction::Allow, GeoIpDirection::In),
+                ],
+                &["em0", "em2"],
+            );
+            assert_eq!(plan.mode(), GeoIpMode::Both);
+            let rules = plan.pf_rules();
+            assert_eq!(rules.len(), 3);
+            for r in &rules {
+                assert!(r.starts_with("block "), "geo-ip must only block: {r}");
+                assert!(r.contains(" on { em0 em2 } "), "{r}");
+                assert!(
+                    !r.starts_with("table"),
+                    "anchor must not define tables (#704)"
+                );
+            }
+            assert!(rules[1].contains("from ! <aifw_geoip_allow_in>"));
+            assert!(rules[2].starts_with("block return out quick"));
+        }
+
+        #[test]
+        fn allowlist_includes_bypass_ranges_and_wan_subnet() {
+            let plan = compile(
+                &[rule("US", GeoIpAction::Allow, GeoIpDirection::In)],
+                &["em0"],
+            );
+            assert_eq!(plan.mode(), GeoIpMode::Allowlist);
+            let allow = plan.allow_in.as_ref().unwrap();
+            for must in [
+                "8.8.8.0/24",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "192.168.0.0/16",
+                "fe80::/10",
+                "203.0.113.0/24",
+            ] {
+                assert!(allow.contains(&net(must)), "{must} missing from allow-list");
+            }
+            assert!(!allow.contains(&net("5.0.0.0/24")));
+        }
+
+        #[test]
+        fn outbound_only_block_leaves_inbound_alone() {
+            let plan = compile(&[rule("RU", GeoIpAction::Block, GeoIpDirection::Out)], &[]);
+            assert!(plan.block_in.is_empty());
+            assert_eq!(plan.block_out.len(), 2);
+            // No WAN known: no `on` clause.
+            assert_eq!(
+                plan.pf_rules(),
+                vec!["block return out quick to <aifw_geoip_block_out> label \"geoip-block-out\""]
+            );
+        }
+
+        #[test]
+        fn disabled_rules_and_unknown_countries() {
+            let mut off = rule("RU", GeoIpAction::Block, GeoIpDirection::In);
+            off.status = GeoIpRuleStatus::Disabled;
+            let plan = compile(
+                &[off, rule("ZZ", GeoIpAction::Block, GeoIpDirection::In)],
+                &["em0"],
+            );
+            assert!(plan.block_in.is_empty());
+            assert!(plan.pf_rules().is_empty());
+            assert_eq!(plan.empty_countries, vec![CountryCode("ZZ".into())]);
+        }
+
+        #[test]
+        fn allowlist_suspended_when_an_allowed_country_has_no_networks() {
+            // A missing database (or unknown code) must not blackhole the WAN.
+            let plan = compile(
+                &[
+                    rule("ZZ", GeoIpAction::Allow, GeoIpDirection::In),
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::In),
+                ],
+                &["em0"],
+            );
+            assert!(plan.allow_in.is_none());
+            assert!(plan.allowlist_suspended.as_deref().unwrap().contains("ZZ"));
+            assert_eq!(plan.mode(), GeoIpMode::Blocklist, "blocks still apply");
+            assert!(!plan.pf_rules().iter().any(|r| r.contains(TABLE_ALLOW_IN)));
+        }
+
+        #[test]
+        fn allowlist_suspended_without_a_wan_interface() {
+            let plan = compile(&[rule("US", GeoIpAction::Allow, GeoIpDirection::In)], &[]);
+            assert!(plan.allow_in.is_none());
+            assert!(plan.allowlist_suspended.as_deref().unwrap().contains("WAN"));
+            assert!(plan.pf_rules().is_empty());
+        }
+
+        #[test]
+        fn matcher_verdicts() {
+            let plan = compile(
+                &[
+                    rule("RU", GeoIpAction::Block, GeoIpDirection::Both),
+                    rule("US", GeoIpAction::Allow, GeoIpDirection::In),
+                ],
+                &["em0"],
+            );
+            let m = PlanMatcher::new(&plan);
+            let v = |s: &str| m.verdict(s.parse().unwrap());
+            assert!(
+                v("5.0.0.9").blocked_in && v("5.0.0.9").in_blocklist && v("5.0.0.9").blocked_out
+            );
+            assert!(v("2a00:1::1").blocked_in, "IPv6 block");
+            assert!(!v("8.8.8.8").blocked_in, "allow-listed");
+            assert!(v("1.1.1.1").blocked_in && v("1.1.1.1").outside_allowlist);
+            assert!(
+                !v("192.168.1.10").blocked_in,
+                "private ranges bypass the allow-list"
+            );
+            assert!(
+                !v("203.0.113.7").blocked_in,
+                "the WAN subnet bypasses the allow-list"
+            );
+            assert!(v("::ffff:5.0.0.9").blocked_in, "v4-mapped v6 matches as v4");
+        }
+
+        #[test]
+        fn cidr_set_edges() {
+            let set = CidrSet::new(&[net("10.0.0.0/8"), net("0.0.0.0/32"), net("::/0")]);
+            assert!(set.contains("10.255.255.255".parse().unwrap()));
+            assert!(!set.contains("11.0.0.0".parse().unwrap()));
+            assert!(set.contains("0.0.0.0".parse().unwrap()));
+            assert!(set.contains("ffff::1".parse().unwrap()));
+            assert!(CidrSet::new(&[]).is_empty());
+        }
+
+        #[test]
+        fn capacity_math() {
+            assert_eq!(required_table_entries(0), 200_000);
+            assert_eq!(required_table_entries(1), 250_000);
+            // US-only allow-list from the real GeoLite2 release.
+            assert_eq!(required_table_entries(262_029 + 11), 500_000);
+            assert!(check_memory(262_040, None).is_ok());
+            assert!(
+                check_memory(262_040, Some(1 << 30)).is_ok(),
+                "1 GiB box holds a US allow-list"
+            );
+            let err = check_memory(1_078_612, Some(1 << 30)).unwrap_err();
+            assert!(err.to_string().contains("MiB"), "{err}");
+        }
+
+        #[test]
+        fn tables_always_lists_all_three_so_stale_content_is_cleared() {
+            let plan = compile(
+                &[rule("RU", GeoIpAction::Block, GeoIpDirection::In)],
+                &["em0"],
+            );
+            let names: Vec<_> = plan.tables().iter().map(|(n, _)| *n).collect();
+            assert_eq!(names, TABLES.to_vec());
+            assert!(plan.tables()[2].1.is_empty());
+        }
     }
 
     // --- TLS tests ---

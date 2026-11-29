@@ -27,7 +27,7 @@ pub use backend::PfBackend;
 pub use error::PfError;
 pub use ioctl::PfIoctl;
 pub use mock::PfMock;
-pub use types::{PfState, PfStats, PfTableEntry};
+pub use types::{PfLabelCounter, PfState, PfStats, PfTableEntry, StateDirection};
 
 /// Return the [`PfBackend`] for the current platform.
 ///

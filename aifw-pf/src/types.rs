@@ -35,6 +35,20 @@ pub struct PfState {
     /// Routing table (FIB) number for the state, when known — used by multi-WAN
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtable: Option<u32>,
+    /// Direction of the packet that created the state on `iface`, when
+    /// known (pfctl prints `<-` for inbound, `->` for outbound)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<StateDirection>,
+}
+
+/// Which way the packet that created a pf state was travelling
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StateDirection {
+    /// Created by an inbound packet (`<-`)
+    In,
+    /// Created by an outbound packet (`->`)
+    Out,
 }
 
 /// Global pf counters as reported by `pfctl -si` (or synthesized by the mock)
@@ -72,5 +86,18 @@ pub struct PfTableEntry {
     /// Packets matched against this entry
     pub packets: u64,
     /// Bytes matched against this entry
+    pub bytes: u64,
+}
+
+/// Counters for every rule carrying one label in an anchor (`pfctl -sl`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PfLabelCounter {
+    /// The rule label
+    pub label: String,
+    /// Times the rule was evaluated
+    pub evaluations: u64,
+    /// Packets that matched the rule
+    pub packets: u64,
+    /// Bytes that matched the rule
     pub bytes: u64,
 }

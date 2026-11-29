@@ -31,6 +31,12 @@ pub enum AifwError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// The request is valid but needs explicit confirmation (e.g. a
+    /// geo-IP change that would block the caller's own address); maps to
+    /// HTTP 409
+    #[error("{0}")]
+    Conflict(String),
+
     /// An underlying I/O operation failed
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

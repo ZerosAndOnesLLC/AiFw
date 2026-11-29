@@ -100,7 +100,8 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .json();
     assert_eq!(list["data"][0]["country"], "CN");
     assert_eq!(list["data"][0]["cidr_count"], 0);
-    assert_eq!(list["data"][0]["table"], "geoip_cn");
+    assert_eq!(list["data"][0]["table"], "aifw_geoip_block_in");
+    assert_eq!(list["data"][0]["direction"], "in");
 
     // Upload the CSV release as separate files.
     let blocks = "network,geoname_id,registered_country_geoname_id\n\
@@ -133,10 +134,20 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .await
         .json();
     assert_eq!(list["data"][0]["cidr_count"], 1);
-    assert_eq!(pf.get_table_entries("geoip_cn").await.unwrap().len(), 1);
+    assert_eq!(
+        pf.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let anchor = pf.get_rules("aifw-geoip").await.unwrap();
     assert_eq!(anchor.len(), 1);
-    assert!(anchor[0].starts_with("block drop in quick from <geoip_cn>"));
+    assert!(
+        anchor[0].starts_with("block drop in quick")
+            && anchor[0].contains("from <aifw_geoip_block_in>"),
+        "{anchor:?}"
+    );
 
     // Settings: a key is stored but never returned; a bad key is refused.
     let st: Value = server
@@ -192,13 +203,26 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
         .json();
     assert_eq!(st["cidrs"], 1);
 
+    // A second rule for the same country is refused (#735).
+    server
+        .post("/api/v1/geoip")
+        .authorization_bearer(&token)
+        .json(&json!({"country": "CN", "action": "allow"}))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
     // Deleting the rule empties the table and the anchor.
     server
         .delete(&format!("/api/v1/geoip/{id}"))
         .authorization_bearer(&token)
         .await
         .assert_status_ok();
-    assert!(pf.get_table_entries("geoip_cn").await.unwrap().is_empty());
+    assert!(
+        pf.get_table_entries("aifw_geoip_block_in")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(pf.get_rules("aifw-geoip").await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -505,4 +529,140 @@ async fn dns_resolver_host_overrides_round_trip() {
         .await
         .json();
     assert!(list["data"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn geoip_policy_check_traffic_and_lockout() {
+    let (_, settings) = test_app().await;
+    let state = crate::create_app_state_in_memory(settings).await.unwrap();
+    state
+        .geoip_engine
+        .load_database(
+            "network,geoname_id,registered_country_geoname_id\n5.0.0.0/24,1,1\n8.8.8.0/24,2,2\n",
+            "geoname_id,locale_code,continent_code,continent_name,country_iso_code\n\
+             1,en,EU,Europe,RU\n2,en,NA,North America,US\n",
+        )
+        .await
+        .unwrap();
+    let pf = state.pf.clone();
+    let server = TestServer::new(crate::build_router(state.clone(), None, "*", false));
+    let token = create_user_and_login(&server).await;
+
+    // Allow-list rules are inbound only; the reason comes back in the body.
+    let resp = server
+        .post("/api/v1/geoip")
+        .authorization_bearer(&token)
+        .json(&json!({"country": "US", "action": "allow", "direction": "out"}))
+        .await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert!(resp.text().contains("inbound"), "{}", resp.text());
+
+    // Block RU both ways.
+    server
+        .post("/api/v1/geoip")
+        .authorization_bearer(&token)
+        .json(&json!({"country": "RU", "action": "block", "direction": "both"}))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let rules = pf.get_rules("aifw-geoip").await.unwrap();
+    assert_eq!(rules.len(), 2, "{rules:?}");
+
+    let policy: Value = server
+        .get("/api/v1/geoip/policy")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(policy["data"]["mode"], "blocklist");
+    assert_eq!(policy["data"]["traffic"]["inbound"]["packets"], 0);
+    assert!(policy["data"]["traffic"]["since"].is_string());
+
+    let check: Value = server
+        .get("/api/v1/geoip/check/5.0.0.7")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(check["data"]["country"], "RU");
+    assert_eq!(check["data"]["verdict"]["blocked_in"], true);
+    assert_eq!(check["data"]["verdict"]["blocked_out"], true);
+    server
+        .get("/api/v1/geoip/check/not-an-ip")
+        .authorization_bearer(&token)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    // Blocked traffic shows up, and resets.
+    let mock = pf
+        .as_any()
+        .downcast_ref::<aifw_pf::PfMock>()
+        .expect("tests run on the mock backend");
+    mock.set_label_counters(
+        "aifw-geoip",
+        vec![aifw_pf::PfLabelCounter {
+            label: "geoip-block-out".into(),
+            evaluations: 4,
+            packets: 4,
+            bytes: 240,
+        }],
+    )
+    .await;
+    let policy: Value = server
+        .get("/api/v1/geoip/policy")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(policy["data"]["traffic"]["outbound"]["packets"], 4);
+    assert_eq!(policy["data"]["traffic"]["outbound"]["bytes"], 240);
+    let reset: Value = server
+        .post("/api/v1/geoip/traffic/reset")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(reset["data"]["outbound"]["packets"], 0);
+
+    // Lockout guard: an admin coming from a US address may not switch on
+    // a US-less allow-list without confirming.
+    let us_admin = Some("8.8.8.8".parse().unwrap());
+    // The allow-list is only enforced with a WAN interface known.
+    sqlx::query(
+        "INSERT OR REPLACE INTO interface_roles (interface_name, role, updated_at) VALUES ('em0', 'WAN', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let mut ru = state
+        .geoip_engine
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.country.0 == "RU")
+        .unwrap();
+    ru.action = aifw_common::GeoIpAction::Allow;
+    ru.direction = aifw_common::GeoIpDirection::In;
+    let by = |confirm_lockout| aifw_core::geoip::Requester {
+        client: us_admin,
+        confirm_lockout,
+    };
+    let err = state
+        .geoip_engine
+        .update_guarded(&ru, by(false))
+        .await
+        .unwrap_err();
+    let (code, body) = crate::routes::engine_error_body(err);
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body.message.contains("8.8.8.8 (US)"), "{}", body.message);
+    assert_eq!(
+        state.geoip_engine.get(ru.id).await.unwrap().action,
+        aifw_common::GeoIpAction::Block,
+        "refused change must not be saved"
+    );
+    state
+        .geoip_engine
+        .update_guarded(&ru, by(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.geoip_engine.get(ru.id).await.unwrap().action,
+        aifw_common::GeoIpAction::Allow
+    );
 }

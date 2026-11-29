@@ -356,6 +356,17 @@ async fn test_restore_pf_failure_after_commit_rolls_back_cleanly() {
         .await
         .unwrap();
     state.rule_engine.add(any_tcp_rule()).await.unwrap();
+    // CN needs networks in the loaded database, or the compiled policy
+    // has nothing to put in a table (#735).
+    state
+        .geoip_engine
+        .load_database(
+            "network,geoname_id,registered_country_geoname_id\n1.0.1.0/24,1814991,1814991\n",
+            "geoname_id,locale_code,continent_code,continent_name,country_iso_code\n\
+             1814991,en,AS,Asia,CN\n",
+        )
+        .await
+        .unwrap();
     let mock = state
         .pf
         .as_any()
@@ -368,6 +379,7 @@ async fn test_restore_pf_failure_after_commit_rolls_back_cleanly() {
         id: uuid::Uuid::new_v4().to_string(),
         country: "CN".to_string(),
         action: aifw_common::GeoIpAction::Block,
+        direction: Some(aifw_common::GeoIpDirection::In),
         label: None,
         status: aifw_common::GeoIpRuleStatus::Active,
     });
@@ -907,4 +919,45 @@ async fn wireguard_enabled_state_round_trips() {
     assert_eq!(t[0].status, aifw_common::VpnStatus::Up);
     let again = crate::backup::build_current_config(&state).await.unwrap();
     assert_eq!(again.vpn.wireguard[0].enabled, Some(true));
+}
+
+/// #735 review: a backup taken before #735 has no `direction`; its `allow`
+/// entries did nothing then and would be an allow-list now, so they come
+/// back disabled with a notice. Duplicate countries (allowed then) can't
+/// all be restored under one-rule-per-country; the first wins.
+#[tokio::test]
+async fn test_restore_pre_735_geoip_allow_rules_come_back_disabled() {
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    let mut config = crate::backup::build_current_config(&state).await.unwrap();
+    let entry = |country: &str, action| aifw_core::config::GeoIpEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        country: country.to_string(),
+        action,
+        direction: None,
+        label: None,
+        status: aifw_common::GeoIpRuleStatus::Active,
+    };
+    config.geoip = vec![
+        entry("US", aifw_common::GeoIpAction::Allow),
+        entry("RU", aifw_common::GeoIpAction::Block),
+        entry("RU", aifw_common::GeoIpAction::Allow),
+    ];
+    crate::backup::apply_firewall_config_or_rollback(&state, &config, &Default::default())
+        .await
+        .expect("restore succeeds");
+
+    let rules = state.geoip_engine.list().await.unwrap();
+    assert_eq!(rules.len(), 2, "duplicate RU skipped: {rules:?}");
+    let us = rules.iter().find(|r| r.country.0 == "US").unwrap();
+    assert_eq!(us.status, aifw_common::GeoIpRuleStatus::Disabled);
+    let ru = rules.iter().find(|r| r.country.0 == "RU").unwrap();
+    assert_eq!(ru.action, aifw_common::GeoIpAction::Block);
+    assert_eq!(ru.status, aifw_common::GeoIpRuleStatus::Active);
+    let notice = state.geoip_engine.notice().await.unwrap().unwrap();
+    assert!(
+        notice.contains("US") && notice.contains("restore"),
+        "{notice}"
+    );
 }

@@ -92,9 +92,69 @@ pub async fn live_max_states() -> Option<u64> {
     None
 }
 
-/// Patch the limit into pf.conf.aifw and reload the full ruleset.
+/// Patch the state limit into pf.conf.aifw and reload the full ruleset.
 /// Called from both the API save path and the daemon boot path.
 pub async fn apply_to_pf(value: u64) -> Result<(), String> {
+    apply_limit(LIMIT_STATES, value).await
+}
+
+/// `set limit` key for the state table.
+const LIMIT_STATES: &str = "states";
+/// `set limit` key for the total entries across all pf tables.
+const LIMIT_TABLE_ENTRIES: &str = "table-entries";
+
+/// The `table-entries` limit pf.conf.aifw sets, or pf's default when it
+/// sets none. `None` when the file can't be read (dev hosts).
+pub async fn table_entries_limit() -> Option<u64> {
+    let conf = tokio::fs::read_to_string(PF_CONF_AIFW).await.ok()?;
+    Some(
+        configured_limit(&conf, LIMIT_TABLE_ENTRIES)
+            .unwrap_or(aifw_common::geoip_policy::PF_DEFAULT_TABLE_ENTRIES),
+    )
+}
+
+/// Make sure pf allows at least `min` table entries (#735: a US-only
+/// geo-IP allow-list alone is ~262k entries, over pf's 200k default).
+/// Only ever raises the limit — it is a cap, not a reservation, so a high
+/// value costs nothing until entries are loaded. Returns the limit now in
+/// force, or `None` on hosts without pf.conf.aifw (dev / tests).
+pub async fn ensure_table_entries(min: u64) -> Result<Option<u64>, String> {
+    let Some(current) = table_entries_limit().await else {
+        return Ok(None);
+    };
+    if current >= min {
+        return Ok(Some(current));
+    }
+    apply_limit(LIMIT_TABLE_ENTRIES, min).await?;
+    tracing::info!(from = current, to = min, "raised pf table-entries limit");
+    Ok(Some(min))
+}
+
+/// Physical memory in bytes (`hw.physmem`), for the geo-IP memory
+/// ceiling. `None` off FreeBSD or when sysctl fails.
+pub async fn physmem() -> Option<u64> {
+    if !cfg!(target_os = "freebsd") {
+        return None;
+    }
+    let out = Command::new("/sbin/sysctl")
+        .args(["-n", "hw.physmem"])
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Value of `set limit <key> N` in `conf`, if present.
+fn configured_limit(conf: &str, key: &str) -> Option<u64> {
+    let prefix = format!("set limit {key} ");
+    conf.lines()
+        .find_map(|l| l.trim().strip_prefix(&prefix))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Patch `set limit <key> <value>` into pf.conf.aifw and reload the full
+/// ruleset (validated with `pfctl -nf` first).
+async fn apply_limit(key: &str, value: u64) -> Result<(), String> {
     let current = match tokio::fs::read_to_string(PF_CONF_AIFW).await {
         Ok(c) => c,
         Err(e) => {
@@ -106,7 +166,7 @@ pub async fn apply_to_pf(value: u64) -> Result<(), String> {
         }
     };
 
-    let patched = patch_limit_line(&current, value);
+    let patched = patch_limit_line(&current, key, value);
     if patched == current {
         // Already at the requested value — nothing to reload.
         return Ok(());
@@ -151,23 +211,22 @@ pub async fn apply_to_pf(value: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Pure patcher: replace an existing `set limit states …` line, or insert
+/// Pure patcher: replace an existing `set limit <key> …` line, or insert
 /// one after the last `set …` option line (options must precede rules in
 /// pf.conf grammar), or after the leading comment block when no options
 /// exist. Kept pure so unit tests pin the syntax — `set limit states { N }`
 /// (braced single value) is a pf parse error.
-fn patch_limit_line(conf: &str, value: u64) -> String {
-    let limit_line = format!("set limit states {value}");
+fn patch_limit_line(conf: &str, key: &str, value: u64) -> String {
+    let prefix = format!("set limit {key} ");
+    let limit_line = format!("set limit {key} {value}");
     let lines: Vec<&str> = conf.lines().collect();
+    let is_ours = |l: &str| l.trim_start().starts_with(&prefix);
 
-    if lines
-        .iter()
-        .any(|l| l.trim_start().starts_with("set limit states"))
-    {
+    if lines.iter().any(|l| is_ours(l)) {
         let out: Vec<String> = lines
             .iter()
             .map(|l| {
-                if l.trim_start().starts_with("set limit states") {
+                if is_ours(l) {
                     limit_line.clone()
                 } else {
                     (*l).to_string()
@@ -225,7 +284,7 @@ mod tests {
     /// wrap the limit-list, not the value. This test pins the correct form.
     #[test]
     fn patch_uses_unbraced_single_limit() {
-        let out = patch_limit_line("set skip on lo0\n\nanchor \"aifw\"\n", 100_000);
+        let out = patch_limit_line("set skip on lo0\n\nanchor \"aifw\"\n", "states", 100_000);
         assert!(
             out.contains("set limit states 100000\n"),
             "expected unbraced `set limit states <N>`, got: {out:?}"
@@ -236,7 +295,7 @@ mod tests {
     #[test]
     fn patch_replaces_existing_limit_line() {
         let conf = "# header\nset skip on lo0\nset limit states 50000\n\nanchor \"aifw\"\n";
-        let out = patch_limit_line(conf, 250_000);
+        let out = patch_limit_line(conf, "states", 250_000);
         assert!(out.contains("set limit states 250000"));
         assert!(!out.lines().any(|l| l == "set limit states 50000"));
         assert_eq!(
@@ -250,7 +309,7 @@ mod tests {
     fn patch_inserts_after_last_option() {
         let conf =
             "# header\nset skip on lo0\nset block-policy drop\n\nscrub in all\n\nanchor \"aifw\"\n";
-        let out = patch_limit_line(conf, 200_000);
+        let out = patch_limit_line(conf, "states", 200_000);
         let lines: Vec<&str> = out.lines().collect();
         let opt_idx = lines
             .iter()
@@ -265,7 +324,7 @@ mod tests {
     #[test]
     fn patch_handles_conf_without_options() {
         let conf = "# only comments\n# more\nanchor \"aifw\"\n";
-        let out = patch_limit_line(conf, 150_000);
+        let out = patch_limit_line(conf, "states", 150_000);
         let lines: Vec<&str> = out.lines().collect();
         let limit_idx = lines
             .iter()
@@ -276,10 +335,30 @@ mod tests {
     }
 
     #[test]
+    fn table_entries_limit_sits_next_to_states_limit() {
+        let conf = "set skip on lo0\nset limit states 100000\nanchor \"aifw\"\n";
+        assert_eq!(configured_limit(conf, "table-entries"), None);
+        let out = patch_limit_line(conf, "table-entries", 500_000);
+        assert_eq!(configured_limit(&out, "table-entries"), Some(500_000));
+        assert_eq!(configured_limit(&out, "states"), Some(100_000));
+        let lines: Vec<&str> = out.lines().collect();
+        let limit = lines
+            .iter()
+            .position(|l| *l == "set limit table-entries 500000")
+            .unwrap();
+        let anchor = lines.iter().position(|l| *l == "anchor \"aifw\"").unwrap();
+        assert!(limit < anchor, "options must precede rules");
+        // Raising again replaces, never duplicates; the states line is untouched.
+        let again = patch_limit_line(&out, "table-entries", 550_000);
+        assert_eq!(again.matches("set limit table-entries").count(), 1);
+        assert!(again.contains("set limit states 100000\n"));
+    }
+
+    #[test]
     fn patch_is_idempotent() {
         let conf = "set skip on lo0\nanchor \"aifw\"\n";
-        let once = patch_limit_line(conf, 100_000);
-        let twice = patch_limit_line(&once, 100_000);
+        let once = patch_limit_line(conf, "states", 100_000);
+        let twice = patch_limit_line(&once, "states", 100_000);
         assert_eq!(once, twice);
     }
 }

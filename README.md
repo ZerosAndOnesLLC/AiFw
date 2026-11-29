@@ -79,7 +79,7 @@ High-performance firewall for FreeBSD built in Rust on top of pf. Optional AI-as
 - **Rate limiting & traffic shaping** — HFSC/PriQ queues, per-IP overload tables, SYN flood protection (CoDel via dummynet FQ-CoDel in development, #532)
 - **AI-assisted alert triage** *(optional)* — an LLM provider you configure reviews critical/high IDS alerts and classifies them (Threats page); off unless a provider is set. Behavioural ML detectors (`aifw-ai`) exist only as unwired prototypes — see the note above.
 - **VPN integration** — WireGuard tunnels + peers, and IKEv2 site-to-site IPsec (tunnel mode, PSK or X.509 auth, NAT-T) powered by strongSwan
-- **Geo-IP filtering** — country-based block/allow with GeoLite2 CSV, CIDR aggregation
+- **Geo-IP filtering** — country blocks (inbound/outbound) and allow-lists from GeoLite2, enforced on the WAN ahead of the firewall rules, with blocked-traffic counters
 - **TLS inspection** — JA3/JA3S fingerprinting, SNI filtering, cert validation, version enforcement
 - **Plugins** — built-in Threat Intel Feeds (Spamhaus/abuse.ch/DShield blocklists into pf) and Notifier (ntfy/Discord/Slack/Telegram/webhook alerts); native Rust plugin API with event hooks, typed settings and a sandboxed pf context ([guide](docs/plugins.md))
 - **High availability (active-passive pair, beta)** — Two AiFw nodes share CARP virtual IPs and pfsync state, with preemption, reason-tracked demotion, a boot hold until state sync completes, persistent maintenance mode, peer health and split-brain detection. Designed so TCP sessions survive a master reboot; automated two-node validation is tracked in #534. See [docs/ha.md](docs/ha.md) for setup, ops, and failure modes.
@@ -202,7 +202,7 @@ NextJS application with 11 pages:
 - **Rules / NAT** — full CRUD with inline forms
 - **Connections** — auto-refreshing live state table
 - **Threats** — AI detection timeline, severity scoring, auto-response history *(WIP — AI module is experimental)*
-- **Geo-IP** — country rules, IP lookup
+- **Geo-IP** — country blocks and allow-list, policy + blocked traffic, address check
 - **VPN** — WireGuard tunnels + peers, IKEv2 IPsec site-to-site tunnels
 - **Cluster** — CARP VIPs, pfsync, node health, health checks, HA dashboard (per-VHID kernel state, demotion, maintenance mode, split brain)
 - **Logs** — filterable audit log with color-coded actions

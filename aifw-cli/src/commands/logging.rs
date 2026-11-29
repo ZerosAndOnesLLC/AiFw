@@ -108,21 +108,6 @@ EXAMPLES:
     },
 }
 
-fn human_bytes(b: u64) -> String {
-    const U: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.1} {}", U[i])
-    }
-}
-
 fn print_syslog(ctx: &mut Ctx, cfg: &Value) -> anyhow::Result<()> {
     if ctx.format().is_structured() {
         return ctx.raw(cfg);
@@ -298,8 +283,16 @@ fn print_rotation(ctx: &mut Ctx, v: &Value) -> anyhow::Result<()> {
         .into_iter()
         .map(|l| {
             let mut r = l.clone();
-            r["_size"] = json!(l["size_bytes"].as_u64().map_or("-".into(), human_bytes));
-            r["_total"] = json!(l["total_bytes"].as_u64().map_or("-".into(), human_bytes));
+            r["_size"] = json!(
+                l["size_bytes"]
+                    .as_u64()
+                    .map_or("-".into(), crate::cli::output::human_bytes)
+            );
+            r["_total"] = json!(
+                l["total_bytes"]
+                    .as_u64()
+                    .map_or("-".into(), crate::cli::output::human_bytes)
+            );
             r
         })
         .collect();
@@ -366,17 +359,5 @@ pub async fn logrotate(ctx: &mut Ctx, cmd: LogrotateCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::human_bytes;
-
-    #[test]
-    fn bytes() {
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1536), "1.5 KB");
-        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }

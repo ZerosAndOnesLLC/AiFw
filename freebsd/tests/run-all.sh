@@ -195,6 +195,7 @@ pass quick on $MGMT_IF keep state
 # the test path (t09 NAT64, #531). Mirrors the appliance pf.conf.
 pass quick inet6 proto icmp6 icmp6-type { routersol, routeradv, neighbrsol, neighbradv }
 anchor "aifw-plugins"
+anchor "aifw-geoip"
 anchor "aifw-pbr"
 anchor "aifw-mwan-leak"
 anchor "aifw-mwan-reply"
@@ -202,7 +203,6 @@ anchor "aifw"
 anchor "aifw-nat"
 anchor "aifw-ratelimit"
 anchor "aifw-vpn"
-anchor "aifw-geoip"
 anchor "aifw-tls"
 anchor "aifw-ha"
 

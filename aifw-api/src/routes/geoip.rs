@@ -7,10 +7,10 @@
 //! (`routes/mod.rs`) and are imported via the wildcard at the top.
 
 use super::*;
-use aifw_common::{CountryCode, GeoIpAction, GeoIpRule, GeoIpRuleStatus};
-use aifw_core::geoip::{GeoIpDbStatus, GeoIpRuleView};
+use aifw_common::{CountryCode, GeoIpAction, GeoIpDirection, GeoIpRule, GeoIpRuleStatus};
+use aifw_core::geoip::{GeoIpCheck, GeoIpDbStatus, GeoIpPolicyStatus, GeoIpRuleView, GeoIpTraffic};
 use axum::Extension;
-use axum::extract::Multipart;
+use axum::extract::{Multipart, Query};
 use std::collections::HashMap;
 
 use crate::auth::AuthUser;
@@ -20,9 +20,47 @@ pub struct CreateGeoIpRuleRequest {
     /// ISO 3166-1 alpha-2; `country` is accepted too (docs used that name)
     #[serde(alias = "country")]
     pub country_code: String,
+    /// `block` or `allow` (allow-list)
     pub action: String,
+    /// `in` (default), `out` or `both`; allow-list rules are `in` only
+    pub direction: Option<String>,
     pub status: Option<String>,
     pub label: Option<String>,
+    /// Go ahead even though the change blocks the address this request
+    /// came from (the API answers 409 otherwise)
+    #[serde(default)]
+    pub confirm_lockout: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteGeoIpRuleQuery {
+    #[serde(default)]
+    pub confirm_lockout: bool,
+}
+
+/// Error with a message body the UI / CLI can show (geo-IP refusals need
+/// explaining). Engine errors go through [`engine_error_body`]; `api_err`
+/// is only for request-shape problems caught before the engine.
+type ApiErr = (StatusCode, Json<MessageResponse>);
+
+fn api_err(code: StatusCode, message: impl Into<String>) -> ApiErr {
+    (
+        code,
+        Json(MessageResponse {
+            message: message.into(),
+        }),
+    )
+}
+
+/// Who is asking, for the engine's lockout guard.
+fn requester(
+    client: Option<Extension<crate::client_ip::ClientIp>>,
+    confirm_lockout: bool,
+) -> aifw_core::geoip::Requester {
+    aifw_core::geoip::Requester {
+        client: client.and_then(|c| c.0.0),
+        confirm_lockout,
+    }
 }
 
 /// Settings for the database: `null` clears the key; absent fields are
@@ -67,11 +105,22 @@ async fn audit(state: &AppState, user: &AuthUser, details: String) {
 /// Push the current rules to pf. The rule row is already saved, so a pf
 /// failure is reported as 500 with the row intact; the periodic
 /// re-apply loop retries.
-async fn apply(state: &AppState) -> Result<(), StatusCode> {
+async fn apply(state: &AppState) -> Result<(), ApiErr> {
     state.geoip_engine.apply_rules().await.map_err(|e| {
         tracing::error!(error = %e, "geoip: applying rules to pf failed");
-        internal()
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("rule saved, but applying it to pf failed: {e}"),
+        )
     })
+}
+
+fn parse_direction(d: Option<&str>) -> Result<GeoIpDirection, ApiErr> {
+    match d {
+        Some(d) => GeoIpDirection::parse(d).map_err(engine_error_body),
+        // Allow-list entries are inbound; blocks default to inbound too.
+        None => Ok(GeoIpDirection::In),
+    }
 }
 
 pub async fn list_geoip_rules(
@@ -88,11 +137,13 @@ pub async fn list_geoip_rules(
 pub async fn create_geoip_rule(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    client: Option<Extension<crate::client_ip::ClientIp>>,
     Json(req): Json<CreateGeoIpRuleRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<GeoIpRule>>), StatusCode> {
-    let country = CountryCode::new(&req.country_code).map_err(|_| bad_request())?;
-    let action = GeoIpAction::parse(&req.action).map_err(|_| bad_request())?;
+) -> Result<(StatusCode, Json<ApiResponse<GeoIpRule>>), ApiErr> {
+    let country = CountryCode::new(&req.country_code).map_err(engine_error_body)?;
+    let action = GeoIpAction::parse(&req.action).map_err(engine_error_body)?;
     let mut rule = GeoIpRule::new(country, action);
+    rule.direction = parse_direction(req.direction.as_deref())?;
     rule.label = req
         .label
         .map(|l| l.trim().to_string())
@@ -100,39 +151,57 @@ pub async fn create_geoip_rule(
     if let Some(s) = req.status.as_deref() {
         rule.status = parse_status(s)?;
     }
-    let rule = state.geoip_engine.add(rule).await.map_err(engine_error)?;
+    let rule = state
+        .geoip_engine
+        .add_guarded(rule, requester(client, req.confirm_lockout))
+        .await
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(
         &state,
         &user,
-        format!("geo-ip rule added: {} {}", rule.action, rule.country),
+        format!(
+            "geo-ip rule added: {} {} ({})",
+            rule.action, rule.country, rule.direction
+        ),
     )
     .await;
     Ok((StatusCode::CREATED, Json(ApiResponse { data: rule })))
 }
 
-fn parse_status(s: &str) -> Result<GeoIpRuleStatus, StatusCode> {
+fn parse_status(s: &str) -> Result<GeoIpRuleStatus, ApiErr> {
     match s {
         "active" => Ok(GeoIpRuleStatus::Active),
         "disabled" => Ok(GeoIpRuleStatus::Disabled),
-        _ => Err(bad_request()),
+        _ => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown status {s} (expected active or disabled)"),
+        )),
     }
 }
 
 pub async fn update_geoip_rule(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    client: Option<Extension<crate::client_ip::ClientIp>>,
     Path(id): Path<String>,
     Json(req): Json<CreateGeoIpRuleRequest>,
-) -> Result<Json<ApiResponse<GeoIpRule>>, StatusCode> {
-    let uuid = Uuid::parse_str(&id).map_err(|_| bad_request())?;
+) -> Result<Json<ApiResponse<GeoIpRule>>, ApiErr> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid rule id"))?;
     let mut rule = state
         .geoip_engine
         .get(uuid)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    rule.country = CountryCode::new(&req.country_code).map_err(|_| bad_request())?;
-    rule.action = GeoIpAction::parse(&req.action).map_err(|_| bad_request())?;
+        .map_err(engine_error_body)?;
+    rule.country = CountryCode::new(&req.country_code).map_err(engine_error_body)?;
+    rule.action = GeoIpAction::parse(&req.action).map_err(engine_error_body)?;
+    rule.direction = match req.direction.as_deref() {
+        Some(d) => GeoIpDirection::parse(d).map_err(engine_error_body)?,
+        // Switching to allow-list resets the direction to inbound.
+        None if rule.action == GeoIpAction::Allow => GeoIpDirection::In,
+        None => rule.direction,
+    };
     if let Some(ref s) = req.status {
         rule.status = parse_status(s)?;
     }
@@ -141,17 +210,18 @@ pub async fn update_geoip_rule(
     }
     state
         .geoip_engine
-        .update(&rule)
+        .update_guarded(&rule, requester(client, req.confirm_lockout))
         .await
-        .map_err(engine_error)?;
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(
         &state,
         &user,
         format!(
-            "geo-ip rule updated: {} {} ({})",
+            "geo-ip rule updated: {} {} {} ({})",
             rule.action,
             rule.country,
+            rule.direction,
             match rule.status {
                 GeoIpRuleStatus::Active => "active",
                 GeoIpRuleStatus::Disabled => "disabled",
@@ -165,19 +235,86 @@ pub async fn update_geoip_rule(
 pub async fn delete_geoip_rule(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    client: Option<Extension<crate::client_ip::ClientIp>>,
     Path(id): Path<String>,
-) -> Result<Json<MessageResponse>, StatusCode> {
-    let uuid = Uuid::parse_str(&id).map_err(|_| bad_request())?;
+    Query(q): Query<DeleteGeoIpRuleQuery>,
+) -> Result<Json<MessageResponse>, ApiErr> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid rule id"))?;
     state
         .geoip_engine
-        .delete(uuid)
+        .delete_guarded(uuid, requester(client, q.confirm_lockout))
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(engine_error_body)?;
     apply(&state).await?;
     audit(&state, &user, format!("geo-ip rule {id} deleted")).await;
     Ok(Json(MessageResponse {
         message: format!("Geo-IP rule {id} deleted"),
     }))
+}
+
+/// What the compiled policy is doing: mode, tables, capacity, blocked traffic.
+pub async fn get_geoip_policy(
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<GeoIpPolicyStatus>>, ApiErr> {
+    let data = state
+        .geoip_engine
+        .policy_status()
+        .await
+        .map_err(engine_error_body)?;
+    Ok(Json(ApiResponse { data }))
+}
+
+/// Country and the policy's verdict for one address.
+pub async fn geoip_check(
+    State(state): State<AppState>,
+    Path(ip_str): Path<String>,
+) -> Result<Json<ApiResponse<GeoIpCheck>>, ApiErr> {
+    let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("not an IP address: {ip_str}"),
+        )
+    })?;
+    let data = state
+        .geoip_engine
+        .check(ip)
+        .await
+        .map_err(engine_error_body)?;
+    Ok(Json(ApiResponse { data }))
+}
+
+/// Dismiss the one-time operator notice.
+pub async fn dismiss_geoip_notice(
+    State(state): State<AppState>,
+) -> Result<Json<MessageResponse>, ApiErr> {
+    state
+        .geoip_engine
+        .clear_notice()
+        .await
+        .map_err(engine_error_body)?;
+    Ok(Json(MessageResponse {
+        message: "Notice dismissed".into(),
+    }))
+}
+
+/// Zero the blocked-traffic totals.
+pub async fn reset_geoip_traffic(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<ApiResponse<GeoIpTraffic>>, ApiErr> {
+    let data = state
+        .geoip_engine
+        .reset_traffic()
+        .await
+        .map_err(engine_error_body)?;
+    audit(
+        &state,
+        &user,
+        "geo-ip blocked-traffic counters reset".into(),
+    )
+    .await;
+    Ok(Json(ApiResponse { data }))
 }
 
 pub async fn geoip_lookup(

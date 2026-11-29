@@ -27,13 +27,16 @@ impl std::fmt::Display for CountryCode {
     }
 }
 
-/// Action for geo-IP rules
+/// Action for geo-IP rules. Geo-IP never passes traffic itself: it runs
+/// ahead of the filter rules (#735), so a pass would bypass them.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GeoIpAction {
-    /// Pass traffic from the country
+    /// Put the country on the inbound allow-list: once any allow rule is
+    /// active, inbound WAN traffic from every *other* country is dropped.
+    /// Traffic from allowed countries still goes through the filter rules.
     Allow,
-    /// Drop traffic from the country
+    /// Drop traffic from (and optionally to) the country
     Block,
 }
 
@@ -60,6 +63,55 @@ impl GeoIpAction {
     }
 }
 
+/// Which traffic a geo-IP *block* rule applies to, as seen from the WAN.
+/// Allow-list rules are always [`GeoIpDirection::In`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum GeoIpDirection {
+    /// Connections arriving from the country (default)
+    #[default]
+    In,
+    /// Connections to the country (LAN clients and the firewall itself)
+    Out,
+    /// Both directions
+    Both,
+}
+
+impl std::fmt::Display for GeoIpDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            GeoIpDirection::In => "in",
+            GeoIpDirection::Out => "out",
+            GeoIpDirection::Both => "both",
+        })
+    }
+}
+
+impl GeoIpDirection {
+    /// Parse "in" / "out" / "both" (case-insensitive; "inbound",
+    /// "outbound" accepted). Fails with `Validation` on anything else.
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "in" | "inbound" => Ok(GeoIpDirection::In),
+            "out" | "outbound" => Ok(GeoIpDirection::Out),
+            "both" => Ok(GeoIpDirection::Both),
+            _ => Err(crate::AifwError::Validation(format!(
+                "unknown geo-ip direction: {s} (expected in, out or both)"
+            ))),
+        }
+    }
+
+    /// Applies to inbound connections
+    pub fn inbound(self) -> bool {
+        matches!(self, GeoIpDirection::In | GeoIpDirection::Both)
+    }
+
+    /// Applies to outbound connections
+    pub fn outbound(self) -> bool {
+        matches!(self, GeoIpDirection::Out | GeoIpDirection::Both)
+    }
+}
+
 /// A geo-IP filtering rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeoIpRule {
@@ -67,9 +119,14 @@ pub struct GeoIpRule {
     pub id: Uuid,
     /// Country whose networks this rule applies to
     pub country: CountryCode,
-    /// Whether to allow or block traffic from the country
+    /// Block the country, or add it to the inbound allow-list
     pub action: GeoIpAction,
-    /// Optional pf rule label; defaults to `geoip-<action>-<country>` when unset
+    /// Traffic a block applies to; allow-list rules are always inbound.
+    /// Absent in snapshots written before #735, which only blocked inbound.
+    #[serde(default)]
+    pub direction: GeoIpDirection,
+    /// Optional operator note. Countries share merged pf tables and rules,
+    /// so it is not rendered into pf.
     pub label: Option<String>,
     /// Whether the rule is active or disabled
     pub status: GeoIpRuleStatus,
@@ -98,6 +155,7 @@ impl GeoIpRule {
             id: Uuid::new_v4(),
             country,
             action,
+            direction: GeoIpDirection::default(),
             label: None,
             status: GeoIpRuleStatus::Active,
             created_at: now,
@@ -105,26 +163,11 @@ impl GeoIpRule {
         }
     }
 
-    /// Generate pf table name for this country
-    pub fn table_name(&self) -> String {
+    /// Per-country pf table used before #735 (`geoip_<cc>`). Rules now
+    /// share merged tables (`geoip_policy`); this name only exists so the
+    /// leftovers on upgraded appliances can be emptied.
+    pub fn legacy_table_name(&self) -> String {
         format!("geoip_{}", self.country.0.to_lowercase())
-    }
-
-    /// Generate the pf rule for this country. It references the root table
-    /// `table_name()` without defining it in the anchor: a `table` line in
-    /// the anchor would create an anchor-local (empty) copy that shadows
-    /// the root table the engine fills (#704).
-    pub fn to_pf_rule(&self) -> String {
-        let action = match self.action {
-            GeoIpAction::Allow => "pass",
-            GeoIpAction::Block => "block drop",
-        };
-        let default_label = format!("geoip-{}-{}", self.action, self.country);
-        let label = self.label.as_deref().unwrap_or(&default_label);
-        format!(
-            "{action} in quick from <{}> label \"{label}\"",
-            self.table_name()
-        )
     }
 }
 
@@ -184,125 +227,126 @@ pub struct GeoIpLookupResult {
 // CIDR aggregation
 // ============================================================
 
-/// Aggregate a list of CIDR networks to reduce the number of pf table entries.
-/// Adjacent and overlapping networks with the same prefix are merged.
-pub fn aggregate_cidrs(mut entries: Vec<(IpAddr, u8)>) -> Vec<(IpAddr, u8)> {
-    if entries.len() <= 1 {
-        return entries;
-    }
-
-    // Sort by IP then prefix
-    entries.sort_by(|a, b| {
-        let cmp = ip_to_u128(a.0).cmp(&ip_to_u128(b.0));
-        if cmp == std::cmp::Ordering::Equal {
-            a.1.cmp(&b.1)
+/// Aggregate CIDR networks into the smallest set of CIDRs covering exactly
+/// the same addresses: overlapping and adjacent networks are merged and the
+/// union is re-cut into aligned blocks. IPv4 and IPv6 are handled
+/// separately (they share no address space). Output is sorted — IPv4
+/// first, then by address — so identical inputs give identical tables.
+/// Entries with an out-of-range prefix are dropped. O(n log n).
+pub fn aggregate_cidrs(entries: Vec<(IpAddr, u8)>) -> Vec<(IpAddr, u8)> {
+    let mut v4: Vec<(u128, u128)> = Vec::new();
+    let mut v6: Vec<(u128, u128)> = Vec::new();
+    for (ip, prefix) in entries {
+        let (val, width, ranges) = match ip {
+            IpAddr::V4(a) => (u128::from(u32::from(a)), 32u32, &mut v4),
+            IpAddr::V6(a) => (u128::from(a), 128u32, &mut v6),
+        };
+        let prefix = u32::from(prefix);
+        if prefix > width {
+            continue;
+        }
+        let host = width - prefix;
+        let size_minus1 = if host == 128 {
+            u128::MAX
         } else {
-            cmp
+            (1u128 << host) - 1
+        };
+        let start = val & !size_minus1;
+        ranges.push((start, start | size_minus1));
+    }
+    let mut out = Vec::new();
+    for (ranges, width) in [(v4, 32u32), (v6, 128u32)] {
+        for (start, end) in merge_ranges(ranges) {
+            range_to_cidrs(start, end, width, &mut out);
         }
-    });
+    }
+    out
+}
 
-    // Remove entries that are already covered by a broader prefix
-    let mut result: Vec<(IpAddr, u8)> = Vec::new();
-    for entry in &entries {
-        if let Some(last) = result.last()
-            && is_subnet_of(entry.0, entry.1, last.0, last.1)
+/// Sort inclusive ranges and merge the ones that overlap or touch.
+fn merge_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && (start <= last.1 || start - 1 == last.1)
         {
-            continue; // already covered
+            last.1 = last.1.max(end);
+            continue;
         }
-        result.push(*entry);
+        merged.push((start, end));
     }
-
-    // Try to merge adjacent same-prefix networks
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut merged = Vec::new();
-        let mut i = 0;
-        while i < result.len() {
-            if i + 1 < result.len() && result[i].1 == result[i + 1].1 && result[i].1 > 0 {
-                let prefix = result[i].1;
-                let a_val = ip_to_u128(result[i].0);
-                let b_val = ip_to_u128(result[i + 1].0);
-                let parent_mask = !((1u128 << (128 - prefix + 1)) - 1);
-                if (a_val & parent_mask) == (b_val & parent_mask) {
-                    // Can merge into parent
-                    merged.push((
-                        u128_to_ip(a_val & parent_mask, result[i].0.is_ipv4()),
-                        prefix - 1,
-                    ));
-                    i += 2;
-                    changed = true;
-                    continue;
-                }
-            }
-            merged.push(result[i]);
-            i += 1;
-        }
-        result = merged;
-    }
-
-    result
+    merged
 }
 
-/// Check if (child_ip/child_prefix) is a subnet of (parent_ip/parent_prefix)
-fn is_subnet_of(child_ip: IpAddr, child_prefix: u8, parent_ip: IpAddr, parent_prefix: u8) -> bool {
-    if child_prefix < parent_prefix {
-        return false;
-    }
-    let mask = if parent_prefix == 0 {
-        0u128
-    } else {
-        !((1u128 << (128 - parent_prefix)) - 1)
-    };
-    let child_val = ip_to_u128(child_ip);
-    let parent_val = ip_to_u128(parent_ip);
-    (child_val & mask) == (parent_val & mask)
-}
-
-fn ip_to_u128(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // Map IPv4 to the upper bits for consistent sorting
-            ((octets[0] as u128) << 120)
-                | ((octets[1] as u128) << 112)
-                | ((octets[2] as u128) << 104)
-                | ((octets[3] as u128) << 96)
+/// Cut the inclusive range `start..=end` into the minimal list of aligned
+/// CIDR blocks (address-family `width` bits).
+fn range_to_cidrs(mut start: u128, end: u128, width: u32, out: &mut Vec<(IpAddr, u8)>) {
+    loop {
+        // Largest block allowed by the alignment of `start`…
+        let align = if start == 0 {
+            width
+        } else {
+            start.trailing_zeros().min(width)
+        };
+        // …and by the remaining length (floor(log2(end - start + 1))).
+        let span = end - start;
+        let fits = if span == u128::MAX {
+            128
+        } else {
+            127 - (span + 1).leading_zeros()
+        };
+        let host = align.min(fits);
+        let ip = if width == 32 {
+            // `start` < 2^32 by construction for IPv4.
+            IpAddr::V4(std::net::Ipv4Addr::from(start as u32))
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::from(start))
+        };
+        // host <= width <= 128, so the prefix fits in a u8.
+        out.push((ip, (width - host) as u8));
+        let size_minus1 = if host == 128 {
+            u128::MAX
+        } else {
+            (1u128 << host) - 1
+        };
+        if end - start == size_minus1 {
+            return;
         }
-        IpAddr::V6(v6) => u128::from(v6),
-    }
-}
-
-fn u128_to_ip(val: u128, is_v4: bool) -> IpAddr {
-    if is_v4 {
-        let a = ((val >> 120) & 0xFF) as u8;
-        let b = ((val >> 112) & 0xFF) as u8;
-        let c = ((val >> 104) & 0xFF) as u8;
-        let d = ((val >> 96) & 0xFF) as u8;
-        IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
-    } else {
-        IpAddr::V6(std::net::Ipv6Addr::from(val))
+        start += size_minus1 + 1;
     }
 }
 
 /// Iterate a GeoLite2 Country CSV blocks file without collecting it.
 /// Expected format: network,geoname_id,registered_country_geoname_id,...
-/// Yields (network_ip, prefix, geoname_id); the header, malformed rows and
-/// rows without a geoname_id are skipped. The real release is ~2M rows, so
-/// this allocates nothing per row.
-pub fn geolite2_blocks(content: &str) -> impl Iterator<Item = (IpAddr, u8, u32)> + '_ {
+/// Yields `(network_ip, prefix, geoname_id, registered_id)`: `geoname_id`
+/// is where MaxMind locates the network, or the registered country when it
+/// couldn't place it; `registered_id` is the registered country as a second
+/// choice for callers whose location lookup doesn't resolve to a country
+/// (a continent-level location). Without the fallbacks allow-list mode
+/// would drop ranges merely because MaxMind couldn't place them (#735).
+/// The header, malformed rows and rows with neither id are skipped. The
+/// real release is ~1M rows, so this allocates nothing per row.
+pub fn geolite2_blocks(content: &str) -> impl Iterator<Item = (IpAddr, u8, u32, Option<u32>)> + '_ {
     content.lines().skip(1).filter_map(|line| {
         let mut fields = line.split(',');
         let network = fields.next()?.trim();
-        let geoname_id: u32 = fields.next()?.trim().parse().ok()?;
+        let located: Option<u32> = fields.next()?.trim().parse().ok();
+        let registered: Option<u32> = fields.next().and_then(|f| f.trim().parse().ok());
+        let geoname_id = located.or(registered)?;
         let (ip, prefix) = network.split_once('/')?;
-        Some((ip.parse().ok()?, prefix.parse().ok()?, geoname_id))
+        Some((
+            ip.parse().ok()?,
+            prefix.parse().ok()?,
+            geoname_id,
+            registered.filter(|r| *r != geoname_id),
+        ))
     })
 }
 
 /// Parse a GeoLite2 Country CSV blocks file into a Vec (see
 /// [`geolite2_blocks`] to stream it instead).
-pub fn parse_geolite2_blocks_csv(content: &str) -> Vec<(IpAddr, u8, u32)> {
+pub fn parse_geolite2_blocks_csv(content: &str) -> Vec<(IpAddr, u8, u32, Option<u32>)> {
     geolite2_blocks(content).collect()
 }
 

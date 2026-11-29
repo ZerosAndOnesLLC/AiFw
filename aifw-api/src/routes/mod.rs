@@ -54,8 +54,9 @@ pub use auth::{
 pub use config_io::{export_config, export_config_with_passphrase, import_config};
 pub use dns::{get_dns, update_dns};
 pub use geoip::{
-    create_geoip_rule, delete_geoip_rule, geoip_lookup, get_geoip_database, list_geoip_rules,
-    refresh_geoip_database, update_geoip_database, update_geoip_rule, upload_geoip_database,
+    create_geoip_rule, delete_geoip_rule, dismiss_geoip_notice, geoip_check, geoip_lookup,
+    get_geoip_database, get_geoip_policy, list_geoip_rules, refresh_geoip_database,
+    reset_geoip_traffic, update_geoip_database, update_geoip_rule, upload_geoip_database,
 };
 pub use interfaces::{get_interface_stats, get_system_routes, list_interfaces};
 pub use nat::{
@@ -129,11 +130,31 @@ pub(crate) fn engine_error(e: aifw_common::AifwError) -> StatusCode {
             StatusCode::BAD_REQUEST
         }
         aifw_common::AifwError::NotFound(_) => StatusCode::NOT_FOUND,
+        aifw_common::AifwError::Conflict(msg) => {
+            tracing::debug!(error = %msg, "request needs confirmation");
+            StatusCode::CONFLICT
+        }
         other => {
             tracing::error!(error = %other, "engine call failed");
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
+}
+
+/// [`engine_error`] with the reason kept in a `{"message": …}` body, for
+/// handlers whose refusals need explaining (geo-IP: duplicate country,
+/// allow-list direction, memory ceiling, lockout). Same mapping, plus
+/// `Conflict` → 409; server-side failures stay generic (logged, 500).
+pub(crate) fn engine_error_body(
+    e: aifw_common::AifwError,
+) -> (StatusCode, axum::Json<MessageResponse>) {
+    let message = match &e {
+        aifw_common::AifwError::Validation(m)
+        | aifw_common::AifwError::NotFound(m)
+        | aifw_common::AifwError::Conflict(m) => m.clone(),
+        _ => "operation failed; see the API log".to_string(),
+    };
+    (engine_error(e), axum::Json(MessageResponse { message }))
 }
 
 pub(super) fn internal() -> StatusCode {

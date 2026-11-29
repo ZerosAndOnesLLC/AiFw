@@ -1,7 +1,7 @@
 //! Upgrade-time healing of `pf.conf.aifw`. aifw-setup only writes the
-//! anchor hooks into newly generated files, so hooks added in later
-//! releases must be patched into existing appliances. The text transform
-//! is pure (tested here); `ensure_rdr_anchor` in main.rs validates and
+//! anchor hooks into newly generated files, so hooks added — or reordered
+//! (#735) — in later releases must be patched into existing appliances. The text transform
+//! is pure (tested here); `ensure_pf_hooks` in main.rs validates and
 //! commits the result.
 
 use aifw_common::anchors;
@@ -15,8 +15,9 @@ fn hook(anchor: &str) -> String {
     format!("anchor \"{anchor}\"")
 }
 
-/// Insert every missing AiFw hook into `content`. Returns `None` when
-/// nothing needs to change.
+/// Insert every missing AiFw hook into `content` and put the filter hooks
+/// in [`anchors::FILTER_HOOKS`] order. Returns `None` when nothing needs to
+/// change.
 ///
 /// - `rdr-anchor "aifw-nat"` after `nat-anchor "aifw-nat"`
 /// - the ND pass rule, then `anchor "aifw-plugins"`, before the first
@@ -24,6 +25,9 @@ fn hook(anchor: &str) -> String {
 ///   multi-WAN `pass quick` policy routes)
 /// - the multi-WAN anchors before `anchor "aifw"`
 /// - the filter-class `anchor "aifw-nat"` after `anchor "aifw"` (#531)
+/// - then every known filter hook is put back in `FILTER_HOOKS` order
+///   ([`reorder_filter_hooks`]); appliances set up before #735 hook
+///   `aifw-geoip` after `aifw`, where it never matches
 pub fn patch_pf_conf(content: &str) -> Option<String> {
     let lines: Vec<&str> = content.lines().collect();
     let has = |wanted: &str| lines.iter().any(|l| l.trim() == wanted);
@@ -89,7 +93,37 @@ pub fn patch_pf_conf(content: &str) -> Option<String> {
         out.push((*line).to_string());
     }
 
+    changed |= reorder_filter_hooks(&mut out);
+
     changed.then(|| out.join("\n") + "\n")
+}
+
+/// Put the known AiFw filter hooks in `lines` into [`anchors::FILTER_HOOKS`]
+/// order, in place. Hooks keep the line slots they occupy, so anything else
+/// (comments, user rules, hooks AiFw doesn't know) stays exactly where it
+/// is — only which hook sits in which slot changes. Returns whether
+/// anything moved.
+fn reorder_filter_hooks(lines: &mut [String]) -> bool {
+    let rank = |line: &str| {
+        let t = line.trim();
+        anchors::FILTER_HOOKS.iter().position(|a| t == hook(a))
+    };
+    let slots: Vec<(usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| rank(l).map(|r| (i, r)))
+        .collect();
+    if slots.windows(2).all(|w| w[0].1 <= w[1].1) {
+        return false;
+    }
+    let mut ordered: Vec<(usize, String)> =
+        slots.iter().map(|(i, r)| (*r, lines[*i].clone())).collect();
+    // Stable: a duplicated hook keeps its relative order.
+    ordered.sort_by_key(|(r, _)| *r);
+    for ((slot, _), (_, line)) in slots.iter().zip(ordered) {
+        lines[*slot] = line;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -151,6 +185,90 @@ mod tests {
             last = p;
         }
         assert_eq!(patch_pf_conf(&patched), None);
+    }
+
+    /// The hook block of a pf.conf.aifw written before #735 (taken from
+    /// the test appliance): `aifw-geoip` after `aifw`.
+    fn pre_735() -> String {
+        let mut s = String::from(
+            "nat-anchor \"aifw\"\nnat-anchor \"aifw-nat\"\nrdr-anchor \"aifw-nat\"\n\
+             nat-anchor \"aifw-vpn\"\n\n# AiFw filter anchors\n",
+        );
+        s.push_str(ND_RULE);
+        s.push('\n');
+        for a in [
+            "aifw-plugins",
+            "aifw-pbr",
+            "aifw-mwan-leak",
+            "aifw-mwan-reply",
+            "aifw",
+            "aifw-nat",
+            "aifw-ratelimit",
+            "aifw-vpn",
+            "aifw-geoip",
+            "aifw-tls",
+            "aifw-ha",
+        ] {
+            s.push_str(&hook(a));
+            s.push('\n');
+        }
+        s.push_str("\n# Default policy\nblock in log all\npass out all keep state\n");
+        s
+    }
+
+    /// Filter hooks in the order they appear in `conf`.
+    fn hook_order(conf: &str) -> Vec<String> {
+        conf.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("anchor \""))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn pre_735_file_gets_geoip_moved_ahead_of_filter() {
+        let patched = patch_pf_conf(&pre_735()).expect("must reorder");
+        let want: Vec<String> = anchors::FILTER_HOOKS.iter().map(|a| hook(a)).collect();
+        assert_eq!(hook_order(&patched), want);
+        // Only the hook slots changed: same line count, ND rule and
+        // everything outside the hook block untouched.
+        assert_eq!(patched.lines().count(), pre_735().lines().count());
+        assert!(patched.find(ND_RULE).unwrap() < patched.find("anchor \"aifw-plugins\"").unwrap());
+        assert!(patched.ends_with("block in log all\npass out all keep state\n"));
+        // Idempotent.
+        assert_eq!(patch_pf_conf(&patched), None);
+    }
+
+    #[test]
+    fn reorder_leaves_interleaved_lines_in_place() {
+        let old = "anchor \"aifw\"\n# keep me\nanchor \"my-own\"\nanchor \"aifw-geoip\"\n\
+                   pass in quick on em0 proto tcp to port 22\n";
+        let mut lines: Vec<String> = old.lines().map(str::to_string).collect();
+        assert!(reorder_filter_hooks(&mut lines));
+        assert_eq!(
+            lines,
+            [
+                "anchor \"aifw-geoip\"",
+                "# keep me",
+                "anchor \"my-own\"",
+                "anchor \"aifw\"",
+                "pass in quick on em0 proto tcp to port 22",
+            ]
+        );
+        assert!(!reorder_filter_hooks(&mut lines));
+    }
+
+    #[test]
+    fn nat_and_rdr_hooks_are_never_reordered() {
+        let mut lines: Vec<String> = [
+            "rdr-anchor \"aifw-nat\"",
+            "nat-anchor \"aifw\"",
+            "anchor \"aifw-plugins\"",
+            "anchor \"aifw-geoip\"",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert!(!reorder_filter_hooks(&mut lines));
     }
 
     #[test]

@@ -133,6 +133,10 @@ pub async fn start(state: AppState) {
         loop {
             tokio::select! {
                 _ = reconcile.tick() => {
+                    // Checkpoint blocked-traffic counters (held in RAM).
+                    if let Err(e) = engine.persist_traffic().await {
+                        tracing::debug!(error = %e, "geo-ip: traffic counter checkpoint failed");
+                    }
                     match engine.rules_fingerprint().await {
                         Ok(now) if now != applied => {
                             match engine.apply_rules().await {
