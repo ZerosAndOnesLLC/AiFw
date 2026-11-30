@@ -30,6 +30,7 @@ social:
   links:
     - https://github.com/ZerosAndOnesLLC/AiFw
     - https://github.com/ZerosAndOnesLLC
+    - https://discord.gg/VXCQvUSk4Q
 
 defaults:
   - scope:
@@ -83,4 +84,7 @@ nav:
       external: true
     - title: GitHub
       url: https://github.com/ZerosAndOnesLLC/AiFw
+      external: true
+    - title: Discord
+      url: https://discord.gg/VXCQvUSk4Q
       external: true
