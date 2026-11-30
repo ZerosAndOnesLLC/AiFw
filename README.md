@@ -9,6 +9,7 @@ High-performance firewall for FreeBSD built in Rust on top of pf. Optional AI-as
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![FreeBSD](https://img.shields.io/badge/FreeBSD-15.x-red.svg)](https://www.freebsd.org/)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org/)
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
 
 ## Screenshots
 
@@ -277,6 +278,12 @@ aifw-api --tokio-console ...   # then: tokio-console http://127.0.0.1:6669
 - **Kernel**: GENERIC with pf enabled
 - **Required**: `/dev/pf` accessible (root or dedicated group)
 - **pf**: `pf_enable="YES"` in `/etc/rc.conf`
+
+## Community
+
+Questions, ideas, or want to show what you're running AiFw on? Join the
+[Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q). Pick AiFw during onboarding to get the #aifw channel, or ask in the #help forum.
+Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesLLC/AiFw/issues). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
