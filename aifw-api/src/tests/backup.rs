@@ -102,6 +102,204 @@ async fn test_restore_round_trips_syslog_config() {
     assert_eq!(*state.syslog.current(), syslog_cfg);
 }
 
+async fn insert_schedule(state: &crate::AppState, id: &str, name: &str, days: &str) {
+    sqlx::query(
+        "INSERT INTO schedules (id, name, time_ranges, days_of_week, enabled, created_at) \
+         VALUES (?1, ?2, '08:00-17:00', ?3, 1, '2026-01-01T00:00:00Z')",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(days)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+}
+
+async fn schedule_rows(state: &crate::AppState) -> Vec<(String, String, String)> {
+    sqlx::query_as("SELECT id, name, days_of_week FROM schedules ORDER BY name")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_restore_round_trips_schedules_with_rules() {
+    // Rules carry schedule_id; the schedules they point at must travel with
+    // them or a restored/HA-synced rule silently runs 24/7.
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    insert_schedule(&state, "s-work", "work", "mon,tue,wed,thu,fri").await;
+    let mut rule = aifw_common::Rule::new(
+        aifw_common::Action::Pass,
+        aifw_common::Direction::In,
+        aifw_common::Protocol::Tcp,
+        aifw_common::RuleMatch {
+            src_addr: aifw_common::Address::Any,
+            src_port: None,
+            dst_addr: aifw_common::Address::Any,
+            dst_port: None,
+        },
+    );
+    rule.schedule_id = Some("s-work".to_string());
+    state.rule_engine.add(rule.clone()).await.unwrap();
+
+    let config = crate::backup::build_current_config(&state).await.unwrap();
+    let exported = config
+        .schedules
+        .as_ref()
+        .expect("export must include schedules");
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].id, "s-work");
+    assert_eq!(
+        exported[0].created_at.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+
+    // Drift after the backup: schedule deleted (rule unlinked), another added.
+    sqlx::query("DELETE FROM schedules")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE rules SET schedule_id = NULL")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    insert_schedule(&state, "s-late", "late", "sat").await;
+
+    crate::backup::apply_firewall_config(&state, &config, &Default::default())
+        .await
+        .expect("restore must succeed");
+
+    assert_eq!(
+        schedule_rows(&state).await,
+        vec![("s-work".into(), "work".into(), "mon,tue,wed,thu,fri".into())],
+        "restore replaces schedules with the backed-up set"
+    );
+    let restored = state.rule_engine.get(rule.id).await.unwrap();
+    assert_eq!(restored.schedule_id.as_deref(), Some("s-work"));
+}
+
+#[tokio::test]
+async fn test_restore_without_schedules_section_leaves_schedules_untouched() {
+    // Backups taken before the section existed must not wipe schedules.
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    insert_schedule(&state, "s-keep", "keep", "mon").await;
+    let mut config = crate::backup::build_current_config(&state).await.unwrap();
+    config.schedules = None;
+    crate::backup::apply_firewall_config(&state, &config, &Default::default())
+        .await
+        .expect("restore must succeed");
+    assert_eq!(schedule_rows(&state).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_normalizes_legacy_schedule_days() {
+    // Rows saved by the old UI held "Mon"; restoring them stores canonical
+    // lowercase so every consumer agrees.
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    let mut config = crate::backup::build_current_config(&state).await.unwrap();
+    config.schedules = Some(vec![aifw_core::config::ScheduleConfig {
+        id: "s-legacy".into(),
+        name: "legacy".into(),
+        description: None,
+        time_ranges: "8:00-17:00".into(),
+        days_of_week: "Fri,Mon".into(),
+        enabled: true,
+        created_at: None,
+    }]);
+    crate::backup::apply_firewall_config(&state, &config, &Default::default())
+        .await
+        .expect("restore must succeed");
+    let (ranges, days, created): (String, String, String) = sqlx::query_as(
+        "SELECT time_ranges, days_of_week, created_at FROM schedules WHERE id = 's-legacy'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(ranges, "08:00-17:00");
+    assert_eq!(days, "mon,fri");
+    assert!(!created.is_empty());
+}
+
+#[tokio::test]
+async fn test_prevalidation_rejects_rule_with_missing_schedule() {
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    insert_schedule(&state, "s-keep", "keep", "mon").await;
+    let mut config = crate::backup::build_current_config(&state).await.unwrap();
+    config.schedules = Some(vec![]);
+    config.rules.push(aifw_core::config::RuleConfig {
+        id: "11111111-1111-1111-1111-111111111111".into(),
+        priority: 1,
+        action: aifw_common::Action::Pass,
+        direction: aifw_common::Direction::In,
+        protocol: aifw_common::Protocol::Tcp,
+        interface: None,
+        src_addr: Some("any".into()),
+        src_port_start: None,
+        src_port_end: None,
+        dst_addr: Some("any".into()),
+        dst_port_start: None,
+        dst_port_end: None,
+        log: false,
+        quick: true,
+        label: None,
+        state_tracking: aifw_common::StateTracking::KeepState,
+        status: aifw_common::RuleStatus::Active,
+        ip_version: aifw_common::IpVersion::Both,
+        src_invert: false,
+        dst_invert: false,
+        schedule_id: Some("s-missing".into()),
+        gateway: None,
+    });
+    assert!(
+        config.validate().unwrap_err().contains("s-missing"),
+        "dangling schedule reference must be named"
+    );
+    crate::backup::apply_firewall_config(&state, &config, &Default::default())
+        .await
+        .expect_err("dangling schedule reference must be refused");
+    assert_eq!(
+        schedule_rows(&state).await.len(),
+        1,
+        "rejected restore must not touch schedules"
+    );
+
+    // Malformed schedule entries are refused too.
+    config.rules.clear();
+    config.schedules = Some(vec![aifw_core::config::ScheduleConfig {
+        id: "s-bad".into(),
+        name: "bad".into(),
+        description: None,
+        time_ranges: "8am-5pm".into(),
+        days_of_week: "mon".into(),
+        enabled: true,
+        created_at: None,
+    }]);
+    assert!(config.validate().unwrap_err().contains("8am-5pm"));
+}
+
+#[tokio::test]
+async fn test_commit_confirm_snapshot_includes_schedules() {
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    insert_schedule(&state, "s-snap", "snap", "sun").await;
+    let json = crate::backup::capture_runtime_snapshot(&state)
+        .await
+        .unwrap();
+    let snap: aifw_core::config::FirewallConfig = serde_json::from_str(&json).unwrap();
+    let section = snap.schedules.expect("rollback snapshot carries schedules");
+    assert_eq!(section.len(), 1);
+    assert_eq!(section[0].id, "s-snap");
+}
+
 #[tokio::test]
 async fn test_restore_without_resolver_section_leaves_config_untouched() {
     // A pre-#589 backup has no dns_resolver section — restoring it must

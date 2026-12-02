@@ -203,12 +203,19 @@ async fn test_engine_schedule_gating() {
     let mut disabled_sched = make_test_rule();
     disabled_sched.schedule_id = Some("off".to_string());
     disabled_sched.label = Some("disabled-sched".to_string());
+    // The engine refuses unknown schedule ids, so a dangling reference only
+    // arises when the schedule row disappears afterwards.
+    insert_schedule("deleted-schedule", "doomed", "00:00-00:00", "", true).await;
     let mut dangling = make_test_rule();
     dangling.schedule_id = Some("deleted-schedule".to_string());
     dangling.label = Some("dangling".to_string());
     for r in [gated, open, disabled_sched, dangling] {
         engine.add(r).await.unwrap();
     }
+    sqlx::query("DELETE FROM schedules WHERE id = 'deleted-schedule'")
+        .execute(db.pool())
+        .await
+        .unwrap();
 
     engine.apply_rules().await.unwrap();
 
@@ -222,6 +229,48 @@ async fn test_engine_schedule_gating() {
     assert!(joined.contains("\"disabled-sched\""));
     assert!(joined.contains("\"dangling\""));
     assert_eq!(pf_rules.len(), 3);
+}
+
+#[tokio::test]
+async fn test_engine_rejects_unknown_schedule_reference() {
+    // A rule pointing at a schedule that doesn't exist would fail open and
+    // run around the clock — the engine refuses it on add and update.
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+
+    let mut rule = make_test_rule();
+    rule.schedule_id = Some("no-such-schedule".to_string());
+    let err = engine.add(rule).await.unwrap_err();
+    assert!(
+        matches!(err, aifw_common::AifwError::Validation(ref m) if m.contains("no-such-schedule")),
+        "{err:?}"
+    );
+
+    // Blank means "no schedule", stored as NULL.
+    let mut rule = make_test_rule();
+    rule.schedule_id = Some("  ".to_string());
+    let added = engine.add(rule).await.unwrap();
+    assert_eq!(added.schedule_id, None);
+
+    sqlx::query(
+        "INSERT INTO schedules (id, name, time_ranges, days_of_week, enabled, created_at) \
+         VALUES ('work', 'work', '08:00-17:00', 'mon', 1, '2026-01-01T00:00:00Z')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut linked = added.clone();
+    linked.schedule_id = Some("work".to_string());
+    engine.update(linked.clone()).await.unwrap();
+    let stored = engine.get(added.id).await.unwrap();
+    assert_eq!(stored.schedule_id.as_deref(), Some("work"));
+
+    linked.schedule_id = Some("gone".to_string());
+    assert!(matches!(
+        engine.update(linked).await,
+        Err(aifw_common::AifwError::Validation(_))
+    ));
 }
 
 #[tokio::test]

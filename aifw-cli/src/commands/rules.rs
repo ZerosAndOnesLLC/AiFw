@@ -106,7 +106,7 @@ pub struct RuleFields {
     /// none, keep_state, modulate_state, synproxy_state
     #[arg(long)]
     pub state: Option<String>,
-    /// Schedule id
+    /// Schedule name or id ("" clears)
     #[arg(long)]
     pub schedule: Option<String>,
     /// Multi-WAN gateway id for policy routing ("" clears)
@@ -152,6 +152,18 @@ fn action_value(s: &str) -> Result<&'static str, CliError> {
 }
 
 impl RuleFields {
+    /// Resolve `--schedule <name|id>` to the schedule id the API stores;
+    /// "" passes through to clear the schedule.
+    async fn resolve_schedule(&mut self, client: &aifw_client::Client) -> anyhow::Result<()> {
+        if let Some(key) = self.schedule.as_deref().map(str::trim)
+            && !key.is_empty()
+        {
+            let found = super::objects::find(client, "/schedules", key, "schedule").await?;
+            self.schedule = Some(super::objects::id_str(&found));
+        }
+        Ok(())
+    }
+
     fn to_fields(&self) -> anyhow::Result<Fields> {
         let mut f = Fields::new()
             .opt(
@@ -323,7 +335,8 @@ pub async fn run(ctx: &mut Ctx, cmd: RulesCmd) -> anyhow::Result<()> {
             let v = client.get(&format!("/rules/{id}")).await?;
             ctx.detail(&v, DETAIL)
         }
-        RulesCmd::Add(a) => {
+        RulesCmd::Add(mut a) => {
+            a.f.resolve_schedule(&client).await?;
             let mut fields = a.f.to_fields()?;
             if a.disabled {
                 fields = fields.set("status", "disabled");
@@ -356,7 +369,8 @@ pub async fn run(ctx: &mut Ctx, cmd: RulesCmd) -> anyhow::Result<()> {
             }
             after_write(ctx, a.f.apply).await
         }
-        RulesCmd::Edit(a) => {
+        RulesCmd::Edit(mut a) => {
+            a.f.resolve_schedule(&client).await?;
             let current = client.get(&format!("/rules/{}", a.id)).await?;
             let body = body::for_update(
                 &mut ctx.io,

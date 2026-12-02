@@ -379,6 +379,235 @@ async fn test_schedule_validation() {
     resp.assert_status(StatusCode::CREATED);
 }
 
+/// Regression: the web UI sends capitalized day names (`["Mon","Fri"]`)
+/// and an array of time ranges. The API must accept that exact shape and
+/// store the canonical lowercase form the rule engine evaluates.
+#[tokio::test]
+async fn test_schedule_accepts_ui_payload_shape() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+
+    let all_days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let resp = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({
+            "name": "ui-shape",
+            "description": "  created from the UI  ",
+            "time_ranges": ["8:00-12:00", " 13:00-17:00 "],
+            "days_of_week": ["Fri", "Mon", "fri"],
+            "enabled": true,
+        }))
+        .await;
+    resp.assert_status(StatusCode::CREATED);
+    let body: Value = resp.json();
+    assert_eq!(body["data"]["days_of_week"], "mon,fri");
+    assert_eq!(body["data"]["time_ranges"], "08:00-12:00,13:00-17:00");
+    assert_eq!(body["data"]["description"], "created from the UI");
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+
+    // Every day the UI can toggle is accepted, in UI casing.
+    let resp = server
+        .put(&format!("/api/v1/schedules/{id}"))
+        .authorization_bearer(&token)
+        .json(&json!({
+            "name": "ui-shape",
+            "time_ranges": ["08:00-17:00"],
+            "days_of_week": all_days,
+            "enabled": false,
+        }))
+        .await;
+    resp.assert_status_ok();
+    let body: Value = resp.json();
+    assert_eq!(body["data"]["days_of_week"], "mon,tue,wed,thu,fri,sat,sun");
+    assert_eq!(body["data"]["enabled"], false);
+    assert!(
+        !body["data"]["created_at"].as_str().unwrap().is_empty(),
+        "update keeps the original created_at"
+    );
+
+    // Stored form is what the rule engine parses.
+    let resp = server
+        .get("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .await;
+    let list: Value = resp.json();
+    let row = &list["data"][0];
+    assert!(
+        aifw_common::schedule::ScheduleSpec::parse(
+            row["time_ranges"].as_str().unwrap(),
+            row["days_of_week"].as_str().unwrap(),
+            true,
+        )
+        .is_some(),
+        "stored schedule must be evaluable by the rule engine: {row}"
+    );
+}
+
+/// Rejections carry a reason the UI/CLI can show, and a duplicate name is a
+/// conflict rather than a bare 400.
+#[tokio::test]
+async fn test_schedule_errors_explain_themselves() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+
+    let resp = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"x","time_ranges":["08:00-17:00"],"days_of_week":["Funday"]}))
+        .await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    let msg = resp.json::<Value>()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("Funday"), "names the bad day: {msg}");
+
+    let resp = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"x","time_ranges":["8am-5pm"]}))
+        .await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    let msg = resp.json::<Value>()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("8am-5pm"), "names the bad range: {msg}");
+
+    for body in [
+        json!({"name":"x","time_ranges":[]}),
+        json!({"name":"x","time_ranges":["08:00-17:00"],"days_of_week":[]}),
+        json!({"name":"   ","time_ranges":["08:00-17:00"]}),
+    ] {
+        let resp = server
+            .post("/api/v1/schedules")
+            .authorization_bearer(&token)
+            .json(&body)
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+        assert!(resp.json::<Value>()["message"].is_string(), "{body}");
+    }
+
+    let ok = json!({"name":"dup","time_ranges":"08:00-17:00"});
+    server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&ok)
+        .await
+        .assert_status(StatusCode::CREATED);
+    let resp = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&ok)
+        .await;
+    resp.assert_status(StatusCode::CONFLICT);
+    let msg = resp.json::<Value>()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("already exists"), "{msg}");
+
+    // Renaming onto an existing name is also a conflict; unknown id is 404.
+    let other: Value = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"other","time_ranges":"08:00-17:00"}))
+        .await
+        .json();
+    let other_id = other["data"]["id"].as_str().unwrap();
+    server
+        .put(&format!("/api/v1/schedules/{other_id}"))
+        .authorization_bearer(&token)
+        .json(&ok)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    server
+        .put("/api/v1/schedules/does-not-exist")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"ghost","time_ranges":"08:00-17:00"}))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+}
+
+/// Full rule ↔ schedule lifecycle: link by id, reject unknown ids, clear
+/// with "", and deleting a schedule unlinks its rules.
+#[tokio::test]
+async fn test_rule_schedule_link_lifecycle() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+
+    let sched: Value = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"office","time_ranges":["08:00-17:00"],"days_of_week":["Mon","Tue"]}))
+        .await
+        .json();
+    let sid = sched["data"]["id"].as_str().unwrap().to_string();
+
+    let base = json!({"action":"pass","direction":"in","protocol":"tcp","interface":"em0"});
+    let with = |extra: Value| {
+        let mut b = base.clone();
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        b
+    };
+
+    // Unknown schedule id is refused, not silently treated as "always on".
+    server
+        .post("/api/v1/rules")
+        .authorization_bearer(&token)
+        .json(&with(json!({"schedule_id":"not-a-schedule"})))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    let rule: Value = server
+        .post("/api/v1/rules")
+        .authorization_bearer(&token)
+        .json(&with(json!({"schedule_id": sid})))
+        .await
+        .json();
+    assert_eq!(rule["data"]["schedule_id"], sid.as_str());
+    let rid = rule["data"]["id"].as_str().unwrap().to_string();
+
+    // "" clears the schedule (what the UI sends for "None").
+    let updated: Value = server
+        .put(&format!("/api/v1/rules/{rid}"))
+        .authorization_bearer(&token)
+        .json(&with(json!({"schedule_id": ""})))
+        .await
+        .json();
+    assert!(updated["data"]["schedule_id"].is_null(), "{updated}");
+
+    // Relink, then delete the schedule: the rule must be unlinked.
+    server
+        .put(&format!("/api/v1/rules/{rid}"))
+        .authorization_bearer(&token)
+        .json(&with(json!({"schedule_id": sid})))
+        .await
+        .assert_status_ok();
+    let del = server
+        .delete(&format!("/api/v1/schedules/{sid}"))
+        .authorization_bearer(&token)
+        .await;
+    del.assert_status_ok();
+    let got: Value = server
+        .get(&format!("/api/v1/rules/{rid}"))
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert!(got["data"]["schedule_id"].is_null(), "{got}");
+
+    // Deleting it again is a 404 with a reason.
+    let resp = server
+        .delete(&format!("/api/v1/schedules/{sid}"))
+        .authorization_bearer(&token)
+        .await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert!(resp.json::<Value>()["message"].is_string());
+}
+
 #[tokio::test]
 async fn test_static_route_validation() {
     let (server, _) = test_app().await;

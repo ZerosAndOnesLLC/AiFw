@@ -107,6 +107,72 @@ async fn aliases_schedules_vlans() {
     .code(6);
     cli.run(&["schedules", "rm", "work", "--yes"]).await.ok();
 
+    // Day names are case-insensitive and stored canonical.
+    cli.run(&[
+        "schedules",
+        "add",
+        "--name",
+        "weekend",
+        "--times",
+        "00:00-00:00",
+        "--days",
+        "Sun,SAT",
+    ])
+    .await
+    .ok();
+    let s = cli.run(&["schedules", "list", "-o", "json"]).await.json();
+    assert_eq!(s["data"][0]["days_of_week"], "sat,sun");
+    // A rejected add shows the API's reason, not just a status.
+    let bad = cli
+        .run(&[
+            "schedules",
+            "add",
+            "--name",
+            "bad",
+            "--times",
+            "08:00-17:00",
+            "--days",
+            "funday",
+        ])
+        .await;
+    bad.code(6);
+    assert!(bad.err.contains("funday"), "stderr: {}", bad.err);
+
+    // Rules accept --schedule by name; "" clears; unknown names are a 5.
+    let added = cli
+        .run(&[
+            "rules",
+            "add",
+            "--action",
+            "pass",
+            "--direction",
+            "in",
+            "--proto",
+            "tcp",
+            "--schedule",
+            "weekend",
+            "-o",
+            "json",
+        ])
+        .await
+        .json();
+    let rule_id = added["data"]["id"].as_str().unwrap().to_string();
+    let sched_id = s["data"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(added["data"]["schedule_id"], sched_id.as_str());
+    cli.run(&["rules", "edit", &rule_id, "--schedule", ""])
+        .await
+        .ok();
+    let r = cli
+        .run(&["rules", "show", &rule_id, "-o", "json"])
+        .await
+        .json();
+    assert!(r["data"]["schedule_id"].is_null(), "{r}");
+    cli.run(&["rules", "edit", &rule_id, "--schedule", "no-such-schedule"])
+        .await
+        .code(5);
+    cli.run(&["rules", "rm", &rule_id, "--yes"]).await.ok();
+    cli.run(&["schedules", "rm", "weekend", "--yes"]).await.ok();
+
     cli.run(&[
         "vlans",
         "add",
