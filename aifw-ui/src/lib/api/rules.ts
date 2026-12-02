@@ -149,7 +149,8 @@ export function actionLabel(a: string): string {
 export function getScheduleName(schedules: Schedule[], scheduleId?: string): string | null {
   if (!scheduleId) return null;
   const sched = schedules.find((s) => s.id === scheduleId);
-  return sched ? sched.name : null;
+  // Deleted schedule: the rule is unconstrained, say so instead of a blank cell.
+  return sched ? sched.name : "Missing schedule";
 }
 
 /* ─── Client-side validation ─────────────────────────────────────── */

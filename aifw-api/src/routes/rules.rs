@@ -352,24 +352,26 @@ pub async fn toggle_block_logging(
 pub async fn reorder_rules(
     State(state): State<AppState>,
     Json(req): Json<ReorderRequest>,
-) -> Result<Json<MessageResponse>, StatusCode> {
-    for (i, id_str) in req.rule_ids.iter().enumerate() {
-        let uuid = Uuid::parse_str(id_str).map_err(|_| bad_request())?;
-        let mut rule = state
-            .rule_engine
-            .get(uuid)
-            .await
-            .map_err(|_| StatusCode::NOT_FOUND)?;
-        rule.priority = i as i32;
-        rule.updated_at = chrono::Utc::now();
-        state
-            .rule_engine
-            .update(rule)
-            .await
-            .map_err(|_| internal())?;
-    }
+) -> Result<Json<MessageResponse>, (StatusCode, Json<MessageResponse>)> {
+    let ids = req
+        .rule_ids
+        .iter()
+        .map(|id| {
+            Uuid::parse_str(id).map_err(|_| {
+                engine_error_body(aifw_common::AifwError::Validation(format!(
+                    "invalid rule id '{id}'"
+                )))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // One transaction in the engine: either the whole order lands or none.
+    state
+        .rule_engine
+        .reorder(&ids)
+        .await
+        .map_err(engine_error_body)?;
     state.set_pending(|p| p.firewall = true).await;
     Ok(Json(MessageResponse {
-        message: format!("{} rules reordered", req.rule_ids.len()),
+        message: format!("{} rules reordered", ids.len()),
     }))
 }

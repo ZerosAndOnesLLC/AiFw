@@ -76,18 +76,38 @@ export function useRules() {
 
   /* ── Reorder ───────────────────────────────────────────────────── */
 
-  const moveRule = async (ruleId: string, direction: "up" | "down") => {
-    const idx = rules.findIndex(r => r.id === ruleId);
-    if (idx < 0) return;
+  /// Move a rule one step within the section the user is looking at
+  /// (interface filter + direction). Swapping with the neighbour in the
+  /// full list moved it past rules hidden by the filter, so nothing
+  /// visible changed. The server reorders the listed rules among the slots
+  /// they already hold, so sending just this section leaves the rest alone.
+  const [reordering, setReordering] = useState(false);
+  const moveRule = async (ruleId: string, direction: "up" | "down", section: Rule[]) => {
+    if (reordering) return;
+    const idx = section.findIndex(r => r.id === ruleId);
     const targetIdx = direction === "up" ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= rules.length) return;
-    const reordered = [...rules];
-    [reordered[idx], reordered[targetIdx]] = [reordered[targetIdx], reordered[idx]];
-    setRules(reordered);
+    if (idx < 0 || targetIdx < 0 || targetIdx >= section.length) return;
+    const newSection = [...section];
+    [newSection[idx], newSection[targetIdx]] = [newSection[targetIdx], newSection[idx]];
+
+    // Optimistic: drop the section's rules back into the global slots they
+    // occupied, in their new order.
+    const sectionIds = new Set(section.map(r => r.id));
+    const queue = [...newSection];
+    setRules(prev => prev.map(r => (sectionIds.has(r.id) ? queue.shift() ?? r : r)));
+
+    setReordering(true);
     try {
-      await reorderRules(reordered.map(r => r.id));
+      await reorderRules(newSection.map(r => r.id));
       setPendingChanges(true);
-    } catch { setError("Failed to save rule order"); }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save rule order");
+    } finally {
+      // Server renumbers priorities; reload so the table shows them (and
+      // reverts the optimistic move if the save failed).
+      await fetchRules();
+      setReordering(false);
+    }
   };
 
   /* ── Block logging toggle ──────────────────────────────────────── */
@@ -177,6 +197,7 @@ export function useRules() {
     blockLoggingPending,
     fetchRules,
     moveRule,
+    reordering,
     toggleBlockLogging,
     applyBlockLogging,
     saveRule,
