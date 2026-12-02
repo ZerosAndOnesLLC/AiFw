@@ -71,7 +71,9 @@ pub use rules::{
     create_rule, delete_rule, get_rule, list_rules, list_system_rules, reorder_rules,
     toggle_block_logging, update_rule,
 };
-pub use schedules::{create_schedule, delete_schedule, list_schedules, update_schedule};
+pub use schedules::{
+    create_schedule, delete_schedule, list_schedules, schedule_clock, update_schedule,
+};
 pub use settings::{
     HISTORY_SECONDS_HARD_MAX, get_dashboard_history_settings, get_generic_settings,
     get_ids_alert_settings, get_tls_settings, get_valkey_settings,

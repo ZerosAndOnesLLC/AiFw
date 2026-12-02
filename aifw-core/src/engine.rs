@@ -219,6 +219,53 @@ impl RuleEngine {
         Ok(())
     }
 
+    /// Every active rule that references a schedule, paired with whether
+    /// it is inside its window at `now` (appliance local time). The daemon's
+    /// schedule watcher diffs successive snapshots to find window flips.
+    pub async fn scheduled_rule_windows(
+        &self,
+        now: chrono::NaiveDateTime,
+    ) -> Result<Vec<(Rule, bool)>> {
+        let (rules, schedules) =
+            tokio::try_join!(self.db.list_active_rules(), self.db.list_schedule_specs())?;
+        Ok(rules
+            .into_iter()
+            .filter(|r| r.schedule_id.is_some())
+            .map(|r| {
+                let active = aifw_common::schedule::rule_schedule_active(
+                    r.schedule_id.as_deref(),
+                    &schedules,
+                    now,
+                );
+                (r, active)
+            })
+            .collect())
+    }
+
+    /// Cut connections that outlive a schedule flip. pf matches packets
+    /// against existing states before rules, so without this a block window
+    /// opening leaves every already-open connection running (and a pass
+    /// window closing leaves its connections up). Kills the states between
+    /// the rule's source and destination when a block rule becomes active or
+    /// a pass rule becomes inactive. Best-effort: failures are logged, the
+    /// ruleset itself is already correct. Returns states killed.
+    pub async fn cut_connections_for_schedule_flip(&self, rule: &Rule, now_active: bool) -> u64 {
+        let Some(pairs) = schedule_flip_kill_pairs(rule, now_active) else {
+            return 0;
+        };
+        let mut killed = 0;
+        for (src, dst) in pairs {
+            match self.pf.kill_states_matching(&src, &dst).await {
+                Ok(n) => killed += n,
+                Err(e) => tracing::warn!(rule_id = %rule.id, %src, %dst, error = %e,
+                    "schedule flip: killing states failed"),
+            }
+        }
+        tracing::info!(rule_id = %rule.id, now_active, killed,
+            "schedule flip: cut existing connections");
+        killed
+    }
+
     /// Normalize and verify a rule's schedule reference: blank means "no
     /// schedule", and a non-blank id must name an existing schedule. A
     /// dangling reference would fail open (rule always on), so refuse it at
@@ -399,4 +446,48 @@ impl RuleEngine {
     pub fn anchor(&self) -> &str {
         &self.anchor
     }
+}
+
+/// The `pfctl -k src -k dst` pairs that end the connections a schedule flip
+/// should stop: a block rule entering its window, or a pass rule leaving it.
+/// `None` when there is nothing to cut, or when cutting would be unsafe or
+/// imprecise:
+/// - source and destination both `any` (would flush the whole state table,
+///   management sessions included);
+/// - a table/alias address (pfctl -k takes hosts or CIDRs, not tables).
+pub fn schedule_flip_kill_pairs(rule: &Rule, now_active: bool) -> Option<Vec<(String, String)>> {
+    use aifw_common::{Action, Address};
+    let cuts = match rule.action {
+        Action::Pass => !now_active,
+        Action::Block | Action::BlockDrop | Action::BlockReturn => now_active,
+    };
+    if !cuts {
+        return None;
+    }
+    let specs = |a: &Address| -> Option<Vec<String>> {
+        match a {
+            Address::Any => Some(vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+            Address::Single(ip) => Some(vec![ip.to_string()]),
+            Address::Network(ip, p) => Some(vec![format!("{ip}/{p}")]),
+            Address::Table(_) => None,
+        }
+    };
+    let (src, dst) = (&rule.rule_match.src_addr, &rule.rule_match.dst_addr);
+    if matches!(src, Address::Any) && matches!(dst, Address::Any) {
+        tracing::warn!(rule_id = %rule.id,
+            "schedule flip: rule matches any→any; not killing states (would drop every connection)");
+        return None;
+    }
+    let (Some(srcs), Some(dsts)) = (specs(src), specs(dst)) else {
+        tracing::warn!(rule_id = %rule.id,
+            "schedule flip: rule uses a table address; existing connections are not cut");
+        return None;
+    };
+    let v6 = |s: &str| s.contains(':');
+    let pairs: Vec<(String, String)> = srcs
+        .iter()
+        .flat_map(|s| dsts.iter().map(move |d| (s.clone(), d.clone())))
+        .filter(|(s, d)| v6(s) == v6(d))
+        .collect();
+    (!pairs.is_empty()).then_some(pairs)
 }

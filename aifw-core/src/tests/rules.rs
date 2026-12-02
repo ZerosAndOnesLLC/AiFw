@@ -406,6 +406,136 @@ async fn test_engine_dangling_schedule_does_not_block_edits_or_reorder() {
     ));
 }
 
+fn state(src: &str, dst: &str) -> aifw_pf::PfState {
+    aifw_pf::PfState {
+        id: 0,
+        protocol: "tcp".into(),
+        src_addr: src.parse().unwrap(),
+        src_port: 40000,
+        dst_addr: dst.parse().unwrap(),
+        dst_port: 443,
+        state: "ESTABLISHED:ESTABLISHED".into(),
+        packets_in: 0,
+        packets_out: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        age_secs: 0,
+        iface: None,
+        rtable: None,
+        direction: None,
+    }
+}
+
+#[tokio::test]
+async fn test_schedule_block_window_cuts_existing_connections() {
+    // The "Kids" case: a block rule for 172.29.11.0/24 enters its window.
+    // Connections the kids already had open must end, everyone else's stay.
+    let db = Database::new_in_memory().await.unwrap();
+    let mock = Arc::new(aifw_pf::PfMock::new());
+    let pf: Arc<dyn PfBackend> = mock.clone();
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    mock.inject_states(vec![
+        state("172.29.11.20", "142.250.1.1"),
+        state("172.29.11.21", "17.0.0.1"),
+        state("172.29.69.10", "142.250.1.1"),
+    ])
+    .await;
+
+    let mut rule = make_test_rule();
+    rule.action = aifw_common::Action::Block;
+    rule.rule_match.src_addr = aifw_common::Address::parse("172.29.11.0/24").unwrap();
+    rule.rule_match.dst_addr = aifw_common::Address::Any;
+
+    // Leaving the window doesn't cut anything for a block rule.
+    assert_eq!(
+        engine.cut_connections_for_schedule_flip(&rule, false).await,
+        0
+    );
+    assert_eq!(
+        engine.cut_connections_for_schedule_flip(&rule, true).await,
+        2
+    );
+    let left = mock.get_states().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].src_addr.to_string(), "172.29.69.10");
+}
+
+#[test]
+fn test_schedule_flip_kill_pairs_rules() {
+    use crate::engine::schedule_flip_kill_pairs;
+    use aifw_common::{Action, Address};
+    let mut r = make_test_rule();
+    r.rule_match.src_addr = Address::parse("10.0.0.0/8").unwrap();
+    r.rule_match.dst_addr = Address::Any;
+
+    // Pass rule: cut when its window closes, not when it opens.
+    r.action = Action::Pass;
+    assert!(schedule_flip_kill_pairs(&r, true).is_none());
+    assert_eq!(
+        schedule_flip_kill_pairs(&r, false).unwrap(),
+        vec![("10.0.0.0/8".to_string(), "0.0.0.0/0".to_string())],
+        "v4 source pairs only with v4 any"
+    );
+
+    // Block variants: cut when the window opens.
+    for a in [Action::Block, Action::BlockDrop, Action::BlockReturn] {
+        r.action = a;
+        assert!(schedule_flip_kill_pairs(&r, true).is_some());
+        assert!(schedule_flip_kill_pairs(&r, false).is_none());
+    }
+
+    // any -> any would drop every connection on the box: refuse.
+    r.rule_match.src_addr = Address::Any;
+    assert!(schedule_flip_kill_pairs(&r, true).is_none());
+
+    // any -> host covers both families' "any" on the matching side.
+    r.rule_match.dst_addr = Address::parse("2001:db8::1").unwrap();
+    assert_eq!(
+        schedule_flip_kill_pairs(&r, true).unwrap(),
+        vec![("::/0".to_string(), "2001:db8::1".to_string())]
+    );
+
+    // Tables can't be expressed to pfctl -k.
+    r.rule_match.src_addr = Address::Table("kids".into());
+    assert!(schedule_flip_kill_pairs(&r, true).is_none());
+}
+
+#[tokio::test]
+async fn test_scheduled_rule_windows_reports_each_scheduled_rule() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    sqlx::query(
+        "INSERT INTO schedules (id, name, time_ranges, days_of_week, enabled, created_at) \
+         VALUES ('kids', 'Kids', '21:30-10:00', 'sun,mon,tue,wed,thu', 1, '2026-01-01T00:00:00Z')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut scheduled = make_test_rule();
+    scheduled.schedule_id = Some("kids".into());
+    let scheduled = engine.add(scheduled).await.unwrap();
+    engine.add(make_test_rule()).await.unwrap(); // unscheduled: not reported
+
+    let at = |d: u32, h: u32, m: u32| {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+    };
+    // Wed 2 Dec 09:31 — inside Tue-night window (Tue listed).
+    let w = engine.scheduled_rule_windows(at(2, 9, 31)).await.unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].0.id, scheduled.id);
+    assert!(w[0].1);
+    // Wed 14:31 — outside.
+    assert!(!engine.scheduled_rule_windows(at(2, 14, 31)).await.unwrap()[0].1);
+    // Fri 4 Dec 09:00 — Thursday night's window still running.
+    assert!(engine.scheduled_rule_windows(at(4, 9, 0)).await.unwrap()[0].1);
+    // Sat 5 Dec 09:00 — Friday night not listed.
+    assert!(!engine.scheduled_rule_windows(at(5, 9, 0)).await.unwrap()[0].1);
+}
+
 #[tokio::test]
 async fn test_engine_gateway_route_to() {
     // Rules referencing a healthy gateway compile route-to; down or

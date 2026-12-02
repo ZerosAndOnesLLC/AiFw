@@ -46,7 +46,7 @@ async fn silence_rsyncd_warning() {
     }
 }
 
-async fn get_kv(pool: &SqlitePool, key: &str) -> Option<String> {
+pub(crate) async fn get_kv(pool: &SqlitePool, key: &str) -> Option<String> {
     sqlx::query_as::<_, (String,)>("SELECT value FROM system_config WHERE key = ?1")
         .bind(key)
         .fetch_optional(pool)

@@ -3,6 +3,9 @@
 import { useEffect, useState, useCallback } from "react";
 import { api } from "@/lib/api";
 import { Toggle } from "@/components/ui/Toggle";
+import { getScheduleClock, type ScheduleClock } from "@/lib/api/schedules";
+import { ClockBanner } from "./components/ClockBanner";
+import { LocalTimeHint } from "./components/LocalTimeHint";
 
 interface Schedule {
   id: string;
@@ -11,6 +14,8 @@ interface Schedule {
   time_ranges: string[];
   days_of_week?: string[];
   enabled: boolean;
+  /** Inside its window on the firewall's clock right now (server-computed) */
+  active_now?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -59,6 +64,7 @@ export default function SchedulesPage() {
   // Save errors render inside the modal — the page banner sits behind the
   // backdrop and can't be read while the form is open.
   const [formError, setFormError] = useState<string | null>(null);
+  const [clock, setClock] = useState<ScheduleClock | null>(null);
 
   const fetchSchedules = useCallback(async () => {
     try {
@@ -81,6 +87,11 @@ export default function SchedulesPage() {
 
   useEffect(() => {
     queueMicrotask(fetchSchedules);
+    // Best-effort: without it the page still works, just without the
+    // timezone banner and local-time hints.
+    queueMicrotask(() => {
+      getScheduleClock().then(setClock).catch(() => setClock(null));
+    });
   }, [fetchSchedules]);
 
   const handleSubmit = async () => {
@@ -221,6 +232,8 @@ export default function SchedulesPage() {
         </button>
       </div>
 
+      {clock && <ClockBanner clock={clock} />}
+
       {/* Error Banner */}
       {error && (
         <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-sm text-red-400 flex items-center justify-between">
@@ -260,6 +273,14 @@ export default function SchedulesPage() {
                     <td className="py-3 px-4">
                       <div>
                         <span className="text-white font-medium">{schedule.name}</span>
+                        {schedule.active_now && (
+                          <span
+                            className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-green-500/15 text-green-400 border border-green-500/30"
+                            title="Inside its window on the firewall's clock right now"
+                          >
+                            Active now
+                          </span>
+                        )}
                         {schedule.description && (
                           <p className="text-xs text-gray-500 mt-0.5">{schedule.description}</p>
                         )}
@@ -268,12 +289,12 @@ export default function SchedulesPage() {
                     <td className="py-3 px-4">
                       <div className="flex flex-wrap gap-1">
                         {schedule.time_ranges.map((range, i) => (
-                          <span
-                            key={i}
-                            className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-gray-700 text-gray-300"
-                          >
-                            {range}
-                          </span>
+                          <div key={i}>
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-gray-700 text-gray-300">
+                              {range}
+                            </span>
+                            {clock && <LocalTimeHint range={range} fwOffset={clock.utc_offset_minutes} />}
+                          </div>
                         ))}
                       </div>
                     </td>
@@ -389,17 +410,22 @@ export default function SchedulesPage() {
 
               {/* Time Ranges */}
               <div>
-                <label className={labelClass}>Time Ranges</label>
+                <label className={labelClass}>
+                  Time Ranges <span className="text-gray-500 font-normal">(firewall time{clock ? `, ${clock.timezone}` : ""})</span>
+                </label>
                 <div className="space-y-2">
                   {form.time_ranges.map((range, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={range}
-                        onChange={(e) => updateTimeRange(idx, e.target.value)}
-                        placeholder="08:00-17:00"
-                        className={inputClass}
-                      />
+                    <div key={idx} className="flex items-start gap-2">
+                      <div className="flex-1">
+                        <input
+                          type="text"
+                          value={range}
+                          onChange={(e) => updateTimeRange(idx, e.target.value)}
+                          placeholder="08:00-17:00"
+                          className={inputClass}
+                        />
+                        {clock && <LocalTimeHint range={range} fwOffset={clock.utc_offset_minutes} />}
+                      </div>
                       {form.time_ranges.length > 1 && (
                         <button
                           onClick={() => removeTimeRange(idx)}
@@ -422,12 +448,17 @@ export default function SchedulesPage() {
                     </svg>
                     Add time range
                   </button>
+                  <p className="text-[10px] text-gray-500">
+                    24-hour HH:MM-HH:MM. An end earlier than the start runs overnight (e.g. 21:30-07:00).
+                  </p>
                 </div>
               </div>
 
               {/* Days of Week */}
               <div>
-                <label className={labelClass}>Days of Week</label>
+                <label className={labelClass}>
+                  Days of Week <span className="text-gray-500 font-normal">(the day a window starts, on the firewall&apos;s clock)</span>
+                </label>
                 <div className="flex gap-2 flex-wrap">
                   {DAYS.map(({ value, label }) => {
                     const isActive = form.days_of_week.includes(value);

@@ -686,6 +686,61 @@ async fn test_rule_reorder_filtered_section() {
 }
 
 #[tokio::test]
+async fn test_schedule_active_now_and_clock() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+
+    // Full-day window on every day: always active; disabled: never.
+    let always: Value = server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"always","time_ranges":"00:00-00:00"}))
+        .await
+        .json();
+    assert_eq!(always["data"]["active_now"], true);
+    server
+        .post("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .json(&json!({"name":"off","time_ranges":"00:00-00:00","enabled":false}))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let list: Value = server
+        .get("/api/v1/schedules")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let by_name = |n: &str| {
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == n)
+            .unwrap()["active_now"]
+            .clone()
+    };
+    assert_eq!(by_name("always"), true);
+    assert_eq!(by_name("off"), false);
+
+    // The clock the engine evaluates against, for the UI's timezone hint.
+    let clock: Value = server
+        .get("/api/v1/schedules/clock")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let c = &clock["data"];
+    assert_eq!(
+        c["timezone"], "UTC",
+        "default when Settings → General is unset"
+    );
+    assert_eq!(
+        c["utc_offset_minutes"].as_i64().unwrap(),
+        i64::from(chrono::Local::now().offset().local_minus_utc() / 60)
+    );
+    assert!(aifw_common::schedule::DAYS_OF_WEEK.contains(&c["weekday"].as_str().unwrap()));
+    assert!(chrono::DateTime::parse_from_rfc3339(c["now"].as_str().unwrap()).is_ok());
+}
+
+#[tokio::test]
 async fn test_static_route_validation() {
     let (server, _) = test_app().await;
     let token = create_user_and_login(&server).await;
