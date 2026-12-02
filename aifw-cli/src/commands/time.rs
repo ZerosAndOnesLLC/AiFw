@@ -20,7 +20,8 @@ pub enum TimeCmd {
     /// Add an upstream NTP server
     AddSource {
         address: String,
-        /// Use NTS (authenticated NTP)
+        /// Mark the source for NTS. Stored only: rTIME doesn't support NTS
+        /// yet, so the source is polled with standard NTPv4.
         #[arg(long)]
         nts: bool,
     },
@@ -71,7 +72,7 @@ pub async fn run(ctx: &mut Ctx, cmd: TimeCmd) -> anyhow::Result<()> {
                 cols: vec![
                     col("ID", "/id"),
                     col("ADDRESS", "/address"),
-                    col("NTS", "/nts"),
+                    wide("NTS (stored, unsupported)", "/nts"),
                     col("ENABLED", "/enabled"),
                     wide("MIN POLL", "/min_poll"),
                     wide("MAX POLL", "/max_poll"),
