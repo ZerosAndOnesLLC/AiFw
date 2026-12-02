@@ -587,6 +587,11 @@ impl PfBackend for PfIoctl {
         Ok(parse_killed_count(&out))
     }
 
+    async fn kill_states_matching(&self, src: &str, dst: &str) -> Result<u64, PfError> {
+        let out = pfctl(&["-k", src, "-k", dst]).await?;
+        Ok(parse_killed_count(&out))
+    }
+
     async fn get_label_counters(&self, anchor: &str) -> Result<Vec<PfLabelCounter>, PfError> {
         let out = pfctl(&["-a", anchor, "-sl"]).await?;
         Ok(parse_label_counters(&out))

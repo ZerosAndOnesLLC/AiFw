@@ -233,7 +233,7 @@ async fn async_main() -> anyhow::Result<()> {
             loop {
                 ticker.tick().await;
                 let fp = schedule_fingerprint(&engine).await;
-                if fp == last {
+                if window_keys(&fp) == window_keys(&last) {
                     continue;
                 }
                 info!("schedule boundary crossed; reloading firewall rules");
@@ -249,7 +249,14 @@ async fn async_main() -> anyhow::Result<()> {
                     // Only advance the fingerprint on success so a failed
                     // reload is retried on the next tick instead of leaving
                     // the stale ruleset loaded silently.
-                    Ok(()) => last = fp,
+                    Ok(()) => {
+                        // The new ruleset only governs *new* connections;
+                        // end the ones a flipped window should stop.
+                        for (rule, active) in schedule_flips(&last, &fp) {
+                            engine.cut_connections_for_schedule_flip(rule, active).await;
+                        }
+                        last = fp;
+                    }
                     Err(e) => error!("schedule reload: apply_rules failed: {e}"),
                 }
             }
@@ -556,33 +563,43 @@ async fn async_main() -> anyhow::Result<()> {
 /// Returns an empty list on DB errors (logged) — comparison against the
 /// previous tick then goes through apply_rules, whose own error handling
 /// retries on the next tick.
-async fn schedule_fingerprint(engine: &RuleEngine) -> Vec<(String, bool)> {
-    let db = engine.db();
-    let (rules, schedules) =
-        match tokio::try_join!(db.list_active_rules(), db.list_schedule_specs()) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "schedule watcher: db read failed");
-                return Vec::new();
-            }
-        };
+/// Scheduled rules with their in-window flag, sorted by id — compared tick
+/// to tick to detect boundaries. A DB read failure yields an empty snapshot
+/// (logged), which the next good read then reconciles.
+async fn schedule_fingerprint(engine: &RuleEngine) -> Vec<(aifw_common::Rule, bool)> {
     let now = chrono::Local::now().naive_local();
-    let mut fp: Vec<(String, bool)> = rules
+    match engine.scheduled_rule_windows(now).await {
+        Ok(mut v) => {
+            v.sort_unstable_by_key(|(r, _)| r.id);
+            v
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "schedule watcher: db read failed");
+            Vec::new()
+        }
+    }
+}
+
+/// Comparable form of a snapshot: (rule id, in-window).
+fn window_keys(snapshot: &[(aifw_common::Rule, bool)]) -> Vec<(uuid::Uuid, bool)> {
+    snapshot.iter().map(|(r, a)| (r.id, *a)).collect()
+}
+
+/// Rules present in both snapshots whose window state changed, with the new
+/// state. Newly added/removed rules aren't flips (their CRUD path applied).
+fn schedule_flips<'a>(
+    before: &[(aifw_common::Rule, bool)],
+    after: &'a [(aifw_common::Rule, bool)],
+) -> Vec<(&'a aifw_common::Rule, bool)> {
+    after
         .iter()
-        .filter(|r| r.schedule_id.is_some())
-        .map(|r| {
-            (
-                r.id.to_string(),
-                aifw_common::schedule::rule_schedule_active(
-                    r.schedule_id.as_deref(),
-                    &schedules,
-                    now,
-                ),
-            )
+        .filter(|(rule, active)| {
+            before
+                .iter()
+                .any(|(prev, was)| prev.id == rule.id && was != active)
         })
-        .collect();
-    fp.sort_unstable();
-    fp
+        .map(|(rule, active)| (rule, *active))
+        .collect()
 }
 
 /// Boot-time drift detection + auto-heal.
@@ -853,5 +870,39 @@ mod pf_reconcile_tests {
         assert!(!pf_status_is_disabled(
             b"Status: Enabled for 0 days 00:01:00\n"
         ));
+    }
+}
+
+#[cfg(test)]
+mod schedule_watch_tests {
+    use super::{schedule_flips, window_keys};
+    use aifw_common::{Action, Direction, Protocol, Rule, RuleMatch};
+
+    fn rule() -> Rule {
+        Rule::new(
+            Action::Block,
+            Direction::In,
+            Protocol::Tcp,
+            RuleMatch {
+                src_addr: aifw_common::Address::Any,
+                src_port: None,
+                dst_addr: aifw_common::Address::Any,
+                dst_port: None,
+            },
+        )
+    }
+
+    #[test]
+    fn flips_are_rules_whose_window_state_changed() {
+        let (a, b, c) = (rule(), rule(), rule());
+        let before = vec![(a.clone(), false), (b.clone(), true)];
+        // a opens, b unchanged, c is new (not a flip — its CRUD path applied)
+        let after = vec![(a.clone(), true), (b.clone(), true), (c, true)];
+        let flips = schedule_flips(&before, &after);
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips[0].0.id, a.id);
+        assert!(flips[0].1);
+        assert_ne!(window_keys(&before), window_keys(&after));
+        assert_eq!(window_keys(&before), window_keys(&before.clone()));
     }
 }

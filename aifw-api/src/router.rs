@@ -72,6 +72,7 @@ pub(crate) fn rules_read() -> Router<AppState> {
         .route("/api/v1/rules/{id}", get(routes::get_rule))
         .route("/api/v1/rules/system", get(routes::list_system_rules))
         .route("/api/v1/schedules", get(routes::list_schedules))
+        .route("/api/v1/schedules/clock", get(routes::schedule_clock))
         .layer(middleware::from_fn(perm_check!(Permission::RulesRead)))
 }
 

@@ -266,6 +266,7 @@ pub async fn schedules(ctx: &mut Ctx, cmd: ScheduleCmd) -> anyhow::Result<()> {
                     col("TIMES", "/time_ranges"),
                     col("DAYS", "/days_of_week"),
                     col("ENABLED", "/enabled"),
+                    col("ACTIVE", "/active_now"),
                     wide("DESCRIPTION", "/description"),
                 ],
             )

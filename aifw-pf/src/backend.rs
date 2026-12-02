@@ -116,6 +116,13 @@ pub trait PfBackend: Send + Sync {
     /// rules for packets that don't match a state. Returns states killed.
     async fn kill_states_between(&self, src: IpAddr, dst: IpAddr) -> Result<u64, crate::PfError>;
 
+    /// Kill states from `src` to `dst`, each a host or CIDR network
+    /// (`0.0.0.0/0` / `::/0` for any). Same `pfctl -k src -k dst` form as
+    /// [`Self::kill_states_between`], so it rides the existing sudoers grant.
+    /// Used when a schedule window flips so connections opened under the
+    /// old ruleset don't outlive it. Returns states killed.
+    async fn kill_states_matching(&self, src: &str, dst: &str) -> Result<u64, crate::PfError>;
+
     /// Per-label rule counters for an anchor (`pfctl -a <anchor> -sl`).
     async fn get_label_counters(&self, anchor: &str)
     -> Result<Vec<PfLabelCounter>, crate::PfError>;

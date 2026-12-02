@@ -319,6 +319,14 @@ impl PfBackend for PfMock {
         Ok((before - states.len()) as u64)
     }
 
+    async fn kill_states_matching(&self, src: &str, dst: &str) -> Result<u64, PfError> {
+        self.check_fail("kill_states_matching").await?;
+        let mut states = self.states.write().await;
+        let before = states.len();
+        states.retain(|s| !(spec_contains(src, s.src_addr) && spec_contains(dst, s.dst_addr)));
+        Ok((before - states.len()) as u64)
+    }
+
     async fn get_label_counters(&self, anchor: &str) -> Result<Vec<PfLabelCounter>, PfError> {
         self.check_fail("get_label_counters").await?;
         Ok(self
@@ -328,5 +336,30 @@ impl PfBackend for PfMock {
             .get(anchor)
             .cloned()
             .unwrap_or_default())
+    }
+}
+
+/// Whether a `pfctl -k` host/CIDR spec covers `ip` (mock only). Families
+/// never match across v4/v6, mirroring pf.
+fn spec_contains(spec: &str, ip: IpAddr) -> bool {
+    let (base, prefix) = match spec.split_once('/') {
+        Some((b, p)) => (b, p.parse::<u32>().ok()),
+        None => (spec, None),
+    };
+    let Ok(base) = base.parse::<IpAddr>() else {
+        return false;
+    };
+    match (base, ip) {
+        (IpAddr::V4(b), IpAddr::V4(i)) => {
+            let bits = prefix.unwrap_or(32).min(32);
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            u32::from(b) & mask == u32::from(i) & mask
+        }
+        (IpAddr::V6(b), IpAddr::V6(i)) => {
+            let bits = prefix.unwrap_or(128).min(128);
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            u128::from(b) & mask == u128::from(i) & mask
+        }
+        _ => false,
     }
 }

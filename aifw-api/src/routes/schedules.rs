@@ -14,6 +14,55 @@ pub struct Schedule {
     pub days_of_week: String, // e.g. "mon,tue,wed,thu,fri"
     pub enabled: bool,
     pub created_at: String,
+    /// Whether the schedule's window covers the firewall's clock right now
+    /// (always false when disabled). Read-only; ignored on input.
+    #[serde(default)]
+    pub active_now: bool,
+}
+
+/// Whether a stored schedule is inside its window at `now` (firewall local
+/// time) — the same evaluation the rule engine uses.
+fn active_at(time_ranges: &str, days: &str, enabled: bool, now: chrono::NaiveDateTime) -> bool {
+    enabled
+        && schedule::ScheduleSpec::parse(time_ranges, days, enabled)
+            .is_some_and(|s| s.is_active_at(now))
+}
+
+fn firewall_now() -> chrono::NaiveDateTime {
+    chrono::Local::now().naive_local()
+}
+
+/// `GET /api/v1/schedules/clock` — the clock schedules are evaluated
+/// against, so the UI can say "times are in UTC" and convert to the
+/// viewer's local time.
+#[derive(Debug, Serialize)]
+pub struct ScheduleClock {
+    /// Configured timezone name (Settings → General), e.g. "UTC"
+    pub timezone: String,
+    /// Offset the firewall's clock is actually running at, in minutes east
+    /// of UTC (authoritative: this is what schedule evaluation uses)
+    pub utc_offset_minutes: i32,
+    /// Firewall local time now, RFC 3339 with offset
+    pub now: String,
+    /// Firewall local weekday now (`mon`..`sun`)
+    pub weekday: String,
+}
+
+pub async fn schedule_clock(State(state): State<AppState>) -> Json<ApiResponse<ScheduleClock>> {
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let timezone = crate::system::get_kv(&state.pool, "timezone")
+        .await
+        .unwrap_or_else(|| "UTC".to_string());
+    let weekday = schedule::DAYS_OF_WEEK[now.weekday().num_days_from_monday() as usize];
+    Json(ApiResponse {
+        data: ScheduleClock {
+            timezone,
+            utc_offset_minutes: now.offset().local_minus_utc() / 60,
+            now: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            weekday: weekday.to_string(),
+        },
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,9 +191,11 @@ pub async fn list_schedules(
         tracing::error!(error = %e, "listing schedules failed");
         internal()
     })?;
+    let now = firewall_now();
     let schedules: Vec<Schedule> = rows
         .into_iter()
         .map(|(id, name, desc, tr, dow, en, ca)| Schedule {
+            active_now: active_at(&tr, &dow, en, now),
             id,
             name,
             description: desc,
@@ -162,6 +213,12 @@ pub async fn create_schedule(
     Json(req): Json<CreateScheduleRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<Schedule>>), Rejection> {
     let input = normalize(req)?;
+    let active_now = active_at(
+        &input.time_ranges,
+        &input.days_of_week,
+        input.enabled,
+        firewall_now(),
+    );
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_rfc3339()?;
     sqlx::query("INSERT INTO schedules (id, name, description, time_ranges, days_of_week, enabled, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)")
@@ -183,6 +240,7 @@ pub async fn create_schedule(
                 name: input.name,
                 description: input.description,
                 time_ranges: input.time_ranges,
+                active_now,
                 days_of_week: input.days_of_week,
                 enabled: input.enabled,
                 created_at: now,
@@ -197,6 +255,12 @@ pub async fn update_schedule(
     Json(req): Json<CreateScheduleRequest>,
 ) -> Result<Json<ApiResponse<Schedule>>, Rejection> {
     let input = normalize(req)?;
+    let active_now = active_at(
+        &input.time_ranges,
+        &input.days_of_week,
+        input.enabled,
+        firewall_now(),
+    );
     let created_at: Option<String> = sqlx::query_scalar(
         "UPDATE schedules SET name=?2, description=?3, time_ranges=?4, days_of_week=?5, enabled=?6 WHERE id=?1 RETURNING created_at",
     )
@@ -222,6 +286,7 @@ pub async fn update_schedule(
             name: input.name,
             description: input.description,
             time_ranges: input.time_ranges,
+            active_now,
             days_of_week: input.days_of_week,
             enabled: input.enabled,
             created_at,
