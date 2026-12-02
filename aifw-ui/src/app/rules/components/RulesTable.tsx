@@ -13,6 +13,7 @@ export function RulesTable({
   sectionRules,
   allRules,
   onMove,
+  moveDisabled = false,
   onToggleStatus,
   onEdit,
   onClone,
@@ -24,6 +25,8 @@ export function RulesTable({
   sectionRules: Rule[];
   allRules: Rule[];
   onMove: (id: string, dir: "up" | "down") => void;
+  /** Disable move buttons while a reorder is saving */
+  moveDisabled?: boolean;
   onToggleStatus: (rule: Rule) => void;
   onEdit: (rule: Rule) => void;
   onClone: (rule: Rule) => void;
@@ -59,7 +62,8 @@ export function RulesTable({
               </tr>
             </thead>
             <tbody>
-              {sectionRules.map((rule) => {
+              {sectionRules.map((rule, sectionIdx) => {
+                // Number = pf evaluation position; moves stay within this section.
                 const globalIdx = allRules.findIndex(r => r.id === rule.id);
                 return (
                   <tr
@@ -71,12 +75,12 @@ export function RulesTable({
                   >
                     <td className="py-1 px-1 w-8" onClick={e => e.stopPropagation()}>
                       <div className="flex flex-col items-center gap-0">
-                        <button onClick={() => onMove(rule.id, "up")} disabled={globalIdx === 0}
+                        <button onClick={() => onMove(rule.id, "up")} disabled={moveDisabled || sectionIdx === 0}
                           className="text-gray-600 hover:text-white disabled:opacity-20 disabled:cursor-default p-0.5" title="Move up">
                           <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}><path strokeLinecap="round" strokeLinejoin="round" d="M5 15l7-7 7 7" /></svg>
                         </button>
                         <span className="text-[9px] text-gray-600">{globalIdx + 1}</span>
-                        <button onClick={() => onMove(rule.id, "down")} disabled={globalIdx === allRules.length - 1}
+                        <button onClick={() => onMove(rule.id, "down")} disabled={moveDisabled || sectionIdx === sectionRules.length - 1}
                           className="text-gray-600 hover:text-white disabled:opacity-20 disabled:cursor-default p-0.5" title="Move down">
                           <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}><path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" /></svg>
                         </button>

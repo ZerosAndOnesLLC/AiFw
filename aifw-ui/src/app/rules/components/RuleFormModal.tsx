@@ -357,6 +357,11 @@ export function RuleFormModal({
                 className={selectClass}
               >
                 <option value="">None</option>
+                {/* A reference to a deleted schedule (older builds could leave
+                    one) is kept visible so it can be seen and cleared. */}
+                {form.schedule_id && !schedules.some((s) => s.id === form.schedule_id) && (
+                  <option value={form.schedule_id}>Missing schedule (rule applies at all times)</option>
+                )}
                 {schedules.map((s) => (
                   <option key={s.id} value={s.id}>{s.name}</option>
                 ))}

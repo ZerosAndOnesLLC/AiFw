@@ -26,6 +26,7 @@ export default function RulesPage() {
     blockLogging,
     blockLoggingPending,
     moveRule,
+    reordering,
     toggleBlockLogging,
     applyBlockLogging,
     saveRule,
@@ -75,6 +76,29 @@ export default function RulesPage() {
 
   const inboundRules = filteredRules.filter((r) => r.direction === "in");
   const outboundRules = filteredRules.filter((r) => r.direction === "out");
+  // Direction "any" (the CLI default) matched neither section and was
+  // invisible; give it its own section when present.
+  const anyDirectionRules = filteredRules.filter((r) => r.direction !== "in" && r.direction !== "out");
+
+  const sections = [
+    {
+      title: "Inbound Rules",
+      rules: inboundRules,
+      icon: <svg className="w-4 h-4 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19 14l-7 7m0 0l-7-7m7 7V3" /></svg>,
+    },
+    {
+      title: "Outbound Rules",
+      rules: outboundRules,
+      icon: <svg className="w-4 h-4 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>,
+    },
+    ...(anyDirectionRules.length > 0
+      ? [{
+          title: "Any Direction",
+          rules: anyDirectionRules,
+          icon: <svg className="w-4 h-4 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" /></svg>,
+        }]
+      : []),
+  ];
 
   /* ── Render ────────────────────────────────────────────────────── */
 
@@ -171,32 +195,22 @@ export default function RulesPage() {
         </div>
       ) : (
         <>
-          {/* Inbound Rules */}
-          <RulesTable
-            title="Inbound Rules"
-            icon={<svg className="w-4 h-4 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19 14l-7 7m0 0l-7-7m7 7V3" /></svg>}
-            sectionRules={inboundRules}
-            allRules={rules}
-            onMove={moveRule}
-            onToggleStatus={toggleStatus}
-            onEdit={handleEdit}
-            onClone={handleClone}
-            onDelete={deleteRule}
-            getScheduleName={(id) => getScheduleName(schedules, id)}
-          />
-          {/* Outbound Rules */}
-          <RulesTable
-            title="Outbound Rules"
-            icon={<svg className="w-4 h-4 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>}
-            sectionRules={outboundRules}
-            allRules={rules}
-            onMove={moveRule}
-            onToggleStatus={toggleStatus}
-            onEdit={handleEdit}
-            onClone={handleClone}
-            onDelete={deleteRule}
-            getScheduleName={(id) => getScheduleName(schedules, id)}
-          />
+          {sections.map((section) => (
+            <RulesTable
+              key={section.title}
+              title={section.title}
+              icon={section.icon}
+              sectionRules={section.rules}
+              allRules={rules}
+              onMove={(id, dir) => moveRule(id, dir, section.rules)}
+              moveDisabled={reordering}
+              onToggleStatus={toggleStatus}
+              onEdit={handleEdit}
+              onClone={handleClone}
+              onDelete={deleteRule}
+              getScheduleName={(id) => getScheduleName(schedules, id)}
+            />
+          ))}
         </>
       )}
 

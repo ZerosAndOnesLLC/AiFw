@@ -273,6 +273,139 @@ async fn test_engine_rejects_unknown_schedule_reference() {
     ));
 }
 
+/// Helper: rule labels in evaluation order.
+async fn labels_in_order(engine: &RuleEngine) -> Vec<String> {
+    engine
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label.unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_engine_reorder_subset_keeps_other_rules_in_place() {
+    // The UI reorders one filtered section (an interface + direction). The
+    // listed rules swap within the slots they hold; hidden rules don't move.
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let mut ids = std::collections::HashMap::new();
+    for (i, label) in ["lan-a", "wan-x", "lan-b", "wan-y", "lan-c"]
+        .iter()
+        .enumerate()
+    {
+        let mut r = make_test_rule();
+        r.priority = i as i32;
+        r.label = Some(label.to_string());
+        ids.insert(*label, engine.add(r).await.unwrap().id);
+    }
+
+    // Move lan-c "up" within the LAN section: [lan-a, lan-c, lan-b]
+    engine
+        .reorder(&[ids["lan-a"], ids["lan-c"], ids["lan-b"]])
+        .await
+        .unwrap();
+    assert_eq!(
+        labels_in_order(&engine).await,
+        ["lan-a", "wan-x", "lan-c", "wan-y", "lan-b"]
+    );
+    // Priorities are renumbered 0..n, so pf order is unambiguous.
+    let prios: Vec<i32> = engine
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.priority)
+        .collect();
+    assert_eq!(prios, [0, 1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn test_engine_reorder_breaks_priority_ties() {
+    // Rules created at the default priority all tie; swapping equal
+    // priorities used to change nothing.
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let mut ids = Vec::new();
+    for label in ["first", "second", "third"] {
+        let mut r = make_test_rule();
+        r.priority = 100;
+        r.label = Some(label.to_string());
+        ids.push(engine.add(r).await.unwrap().id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    engine.reorder(&[ids[2], ids[0]]).await.unwrap();
+    assert_eq!(labels_in_order(&engine).await, ["third", "second", "first"]);
+}
+
+#[tokio::test]
+async fn test_engine_reorder_rejects_bad_input_atomically() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let mut a = make_test_rule();
+    a.priority = 0;
+    a.label = Some("a".into());
+    let a = engine.add(a).await.unwrap().id;
+    let mut b = make_test_rule();
+    b.priority = 1;
+    b.label = Some("b".into());
+    let b = engine.add(b).await.unwrap().id;
+
+    assert!(matches!(
+        engine.reorder(&[b, a, b]).await,
+        Err(aifw_common::AifwError::Validation(_))
+    ));
+    assert!(matches!(
+        engine.reorder(&[]).await,
+        Err(aifw_common::AifwError::Validation(_))
+    ));
+    assert!(matches!(
+        engine.reorder(&[b, uuid::Uuid::new_v4()]).await,
+        Err(aifw_common::AifwError::NotFound(_))
+    ));
+    assert_eq!(labels_in_order(&engine).await, ["a", "b"], "nothing moved");
+}
+
+#[tokio::test]
+async fn test_engine_dangling_schedule_does_not_block_edits_or_reorder() {
+    // Appliances can hold rules whose schedule row is gone (pre-#742
+    // restores). Keeping that reference must not make the rule uneditable
+    // or break reordering; pointing at a *new* unknown id is still refused.
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let mut r = make_test_rule();
+    r.label = Some("legacy".into());
+    let r = engine.add(r).await.unwrap();
+    let mut other = make_test_rule();
+    other.label = Some("other".into());
+    let other = engine.add(other).await.unwrap();
+    sqlx::query("UPDATE rules SET schedule_id = 'vanished' WHERE id = ?1")
+        .bind(r.id.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let mut edited = engine.get(r.id).await.unwrap();
+    edited.label = Some("legacy-edited".into());
+    engine.update(edited.clone()).await.unwrap();
+    assert_eq!(
+        engine.get(r.id).await.unwrap().schedule_id.as_deref(),
+        Some("vanished")
+    );
+    engine.reorder(&[other.id, r.id]).await.unwrap();
+
+    edited.schedule_id = Some("also-missing".into());
+    assert!(matches!(
+        engine.update(edited).await,
+        Err(aifw_common::AifwError::Validation(_))
+    ));
+}
+
 #[tokio::test]
 async fn test_engine_gateway_route_to() {
     // Rules referencing a healthy gateway compile route-to; down or

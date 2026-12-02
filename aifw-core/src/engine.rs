@@ -84,7 +84,7 @@ impl RuleEngine {
     /// Fails on validation or DB errors.
     pub async fn add(&self, mut rule: Rule) -> Result<Rule> {
         validate_rule(&rule)?;
-        self.check_schedule_ref(&mut rule).await?;
+        self.check_schedule_ref(&mut rule, None).await?;
         let pf_syntax = rule.to_pf_rule(&self.anchor);
         // PERF-H6 (#350): mutation + audit row commit together — one fsync
         // instead of two per rule change.
@@ -121,7 +121,13 @@ impl RuleEngine {
     /// untouched until [`Self::apply_rules`].
     pub async fn update(&self, mut rule: Rule) -> Result<()> {
         validate_rule(&rule)?;
-        self.check_schedule_ref(&mut rule).await?;
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar("SELECT schedule_id FROM rules WHERE id = ?1")
+                .bind(rule.id.to_string())
+                .fetch_optional(self.db.pool())
+                .await?;
+        self.check_schedule_ref(&mut rule, stored.flatten().as_deref())
+            .await?;
         let mut tx = self.db.pool().begin().await?;
         Database::update_rule_on(&mut *tx, &rule).await?;
         AuditLog::log_on(
@@ -155,11 +161,74 @@ impl RuleEngine {
         Ok(())
     }
 
+    /// Reorder rules (pf evaluation order). The listed rules take the
+    /// priority slots they already occupy, in the order given; every rule is
+    /// then renumbered `0..n` so ties (several rules at the default priority)
+    /// can't swallow the move. A partial list — one filtered UI section, or
+    /// `aifw rules reorder b a` — therefore reorders just those rules and
+    /// leaves the rest where they are. One transaction, one audit row.
+    pub async fn reorder(&self, ids: &[Uuid]) -> Result<()> {
+        if ids.is_empty() {
+            return Err(AifwError::Validation("no rule ids given".to_string()));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        if let Some(dup) = ids.iter().find(|id| !seen.insert(**id)) {
+            return Err(AifwError::Validation(format!("rule {dup} listed twice")));
+        }
+
+        let mut tx = self.db.pool().begin().await?;
+        let mut order: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM rules ORDER BY priority ASC, created_at ASC")
+                .fetch_all(&mut *tx)
+                .await?;
+        let wanted: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let mut slots = Vec::with_capacity(wanted.len());
+        for id in &wanted {
+            let pos = order
+                .iter()
+                .position(|r| r == id)
+                .ok_or_else(|| AifwError::NotFound(format!("rule {id} not found")))?;
+            slots.push(pos);
+        }
+        slots.sort_unstable();
+        for (slot, id) in slots.into_iter().zip(wanted) {
+            order[slot] = id;
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        for (priority, id) in order.iter().enumerate() {
+            sqlx::query(
+                "UPDATE rules SET priority = ?1, updated_at = ?2 WHERE id = ?3 AND priority <> ?1",
+            )
+            .bind(priority as i64)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        AuditLog::log_on(
+            &mut *tx,
+            AuditAction::RuleUpdated,
+            None,
+            &format!("reordered {} rules", ids.len()),
+            "engine",
+        )
+        .await?;
+        tx.commit().await?;
+        tracing::info!(count = ids.len(), "rules reordered");
+        Ok(())
+    }
+
     /// Normalize and verify a rule's schedule reference: blank means "no
     /// schedule", and a non-blank id must name an existing schedule. A
     /// dangling reference would fail open (rule always on), so refuse it at
     /// write time instead of letting the time window silently vanish.
-    async fn check_schedule_ref(&self, rule: &mut Rule) -> Result<()> {
+    ///
+    /// `unchanged` is the reference already stored for this rule: keeping it
+    /// is always allowed, so a rule left dangling by an older build (or a
+    /// pre-schedules backup) can still be edited and reordered — the engine
+    /// then treats it as unscheduled, exactly as before.
+    async fn check_schedule_ref(&self, rule: &mut Rule, unchanged: Option<&str>) -> Result<()> {
         rule.schedule_id = rule
             .schedule_id
             .take()
@@ -168,6 +237,9 @@ impl RuleEngine {
         let Some(id) = rule.schedule_id.as_deref() else {
             return Ok(());
         };
+        if unchanged == Some(id) {
+            return Ok(());
+        }
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM schedules WHERE id = ?1")
             .bind(id)
             .fetch_optional(self.db.pool())

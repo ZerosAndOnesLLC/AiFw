@@ -56,7 +56,12 @@ export default function PortForwardPage() {
     const reordered = [...rules];
     [reordered[idx], reordered[targetIdx]] = [reordered[targetIdx], reordered[idx]];
     setRules(reordered);
-    try { await api.put("/api/v1/nat/reorder", { rule_ids: reordered.map(x => x.id) }); } catch { setError("Failed to save order"); }
+    try {
+      await api.put("/api/v1/nat/reorder", { rule_ids: reordered.map(x => x.id) });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save order");
+      await fetchRules(); // revert the optimistic move
+    }
   };
 
   const fetchRules = useCallback(async () => {

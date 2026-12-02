@@ -62,7 +62,10 @@ export default function OutboundNatPage() {
     setRules(reordered);
     try {
       await api.put("/api/v1/nat/reorder", { rule_ids: reordered.map(x => x.id) });
-    } catch { setError("Failed to save order"); }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save order");
+      await fetchRules(); // revert the optimistic move
+    }
   };
 
   const fetchRules = useCallback(async () => {

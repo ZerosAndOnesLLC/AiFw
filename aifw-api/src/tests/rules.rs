@@ -608,6 +608,83 @@ async fn test_rule_schedule_link_lifecycle() {
     assert!(resp.json::<Value>()["message"].is_string());
 }
 
+/// Regression: on `/rules/?interface=vtnet1` the up arrow swapped the rule
+/// with a hidden neighbour on another interface, so nothing visibly moved.
+/// The UI now sends just the visible section; the API must reorder those
+/// rules among their own slots and leave every other rule where it was.
+#[tokio::test]
+async fn test_rule_reorder_filtered_section() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+    let mut ids = Vec::new();
+    for (i, (iface, label)) in [
+        ("vtnet1", "lan-1"),
+        ("vtnet0", "wan-1"),
+        ("vtnet0", "wan-2"),
+        ("vtnet1", "lan-2"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let v: Value = server
+            .post("/api/v1/rules")
+            .authorization_bearer(&token)
+            .json(&json!({"action":"pass","direction":"in","protocol":"tcp",
+                "interface": iface, "label": label, "priority": i}))
+            .await
+            .json();
+        ids.push(v["data"]["id"].as_str().unwrap().to_string());
+    }
+    // vtnet1 section is [lan-1, lan-2]; one "up" click on lan-2:
+    server
+        .put("/api/v1/rules/reorder")
+        .authorization_bearer(&token)
+        .json(&json!({"rule_ids": [ids[3], ids[0]]}))
+        .await
+        .assert_status_ok();
+    let list: Value = server
+        .get("/api/v1/rules")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let labels: Vec<&str> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["lan-2", "wan-1", "wan-2", "lan-1"]);
+
+    // Bad input is explained and changes nothing.
+    let resp = server
+        .put("/api/v1/rules/reorder")
+        .authorization_bearer(&token)
+        .json(&json!({"rule_ids": ["not-a-uuid"]}))
+        .await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert!(
+        resp.json::<Value>()["message"]
+            .as_str()
+            .unwrap()
+            .contains("not-a-uuid")
+    );
+    let resp = server
+        .put("/api/v1/rules/reorder")
+        .authorization_bearer(&token)
+        .json(&json!({"rule_ids": [ids[0], uuid::Uuid::new_v4().to_string()]}))
+        .await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    let after: Value = server
+        .get("/api/v1/rules")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(
+        after["data"], list["data"],
+        "failed reorder must not move anything"
+    );
+}
+
 #[tokio::test]
 async fn test_static_route_validation() {
     let (server, _) = test_app().await;
