@@ -42,7 +42,7 @@ resolver = "2"
 
 [workspace.package]
 
-version = "5.118.1"
+version = "5.118.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ZerosAndOnesLLC/AiFw"
