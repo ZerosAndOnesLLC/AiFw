@@ -225,14 +225,48 @@ async fn async_main() -> anyhow::Result<()> {
     {
         let engine = engine.clone();
         let vpn_engine = aifw_core::VpnEngine::new(pool.clone(), pf.clone());
-        let baseline = schedule_fingerprint(&engine).await;
+        // Windows that flipped while the daemon was down (update, reboot):
+        // the boot apply_rules above already loaded the right ruleset, but
+        // connections opened under the old one survive — cut them, using
+        // the states persisted at the last flip. A fresh install has none.
+        let baseline = match schedule_fingerprint(&engine).await {
+            Ok(fp) => {
+                match engine.load_schedule_window_state().await {
+                    Ok(persisted) => {
+                        for (rule, active) in &fp {
+                            if persisted.get(&rule.id).is_some_and(|was| was != active) {
+                                engine
+                                    .cut_connections_for_schedule_flip(rule, *active)
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e,
+                        "schedule watcher: reading persisted window state failed"),
+                }
+                save_windows(&engine, &fp).await;
+                fp
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "schedule watcher: initial db read failed");
+                Vec::new()
+            }
+        };
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = baseline;
             loop {
                 ticker.tick().await;
-                let fp = schedule_fingerprint(&engine).await;
+                // A failed read is not "no scheduled rules": keep the last
+                // snapshot so the next good tick still sees the flip.
+                let fp = match schedule_fingerprint(&engine).await {
+                    Ok(fp) => fp,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "schedule watcher: db read failed; retrying next tick");
+                        continue;
+                    }
+                };
                 if window_keys(&fp) == window_keys(&last) {
                     continue;
                 }
@@ -255,6 +289,7 @@ async fn async_main() -> anyhow::Result<()> {
                         for (rule, active) in schedule_flips(&last, &fp) {
                             engine.cut_connections_for_schedule_flip(rule, active).await;
                         }
+                        save_windows(&engine, &fp).await;
                         last = fp;
                     }
                     Err(e) => error!("schedule reload: apply_rules failed: {e}"),
@@ -564,19 +599,23 @@ async fn async_main() -> anyhow::Result<()> {
 /// previous tick then goes through apply_rules, whose own error handling
 /// retries on the next tick.
 /// Scheduled rules with their in-window flag, sorted by id — compared tick
-/// to tick to detect boundaries. A DB read failure yields an empty snapshot
-/// (logged), which the next good read then reconciles.
-async fn schedule_fingerprint(engine: &RuleEngine) -> Vec<(aifw_common::Rule, bool)> {
+/// to tick to detect boundaries.
+async fn schedule_fingerprint(
+    engine: &RuleEngine,
+) -> aifw_common::Result<Vec<(aifw_common::Rule, bool)>> {
     let now = chrono::Local::now().naive_local();
-    match engine.scheduled_rule_windows(now).await {
-        Ok(mut v) => {
-            v.sort_unstable_by_key(|(r, _)| r.id);
-            v
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "schedule watcher: db read failed");
-            Vec::new()
-        }
+    let mut v = engine.scheduled_rule_windows(now).await?;
+    v.sort_unstable_by_key(|(r, _)| r.id);
+    Ok(v)
+}
+
+/// Persist the window states the watcher just acted on (best-effort).
+async fn save_windows(engine: &RuleEngine, snapshot: &[(aifw_common::Rule, bool)]) {
+    if let Err(e) = engine
+        .save_schedule_window_state(&window_keys(snapshot))
+        .await
+    {
+        tracing::warn!(error = %e, "schedule watcher: persisting window state failed");
     }
 }
 

@@ -162,139 +162,7 @@ impl PfBackend for PfIoctl {
 
     async fn get_states(&self) -> Result<Vec<PfState>, PfError> {
         let out = pfctl(&["-ss", "-vv"]).await?;
-        // Parse pfctl -ss -vv output (multi-line per state):
-        // all tcp 192.168.1.1:12345 -> 10.0.0.1:443 ESTABLISHED:ESTABLISHED
-        //    age 00:20:53, expires in 05:00:00, 950:2935 pkts, 65306:3890325 bytes, ...
-        let mut states: Vec<PfState> = Vec::new();
-        let mut current: Option<PfState> = None;
-
-        for line in out.lines() {
-            if line.is_empty() || line.starts_with("No ") {
-                continue;
-            }
-
-            if !line.starts_with(' ') && !line.starts_with('\t') {
-                // New state line — save previous if any
-                if let Some(s) = current.take() {
-                    states.push(s);
-                }
-
-                // Anchor on the direction arrow (`->` or `<-`). pfctl's
-                // header line shape is:
-                //   <iface_or_all> <proto> <left> [(<nat_map>)] <arrow> <right> <state>...
-                // Indexing fixed offsets like parts[4]/parts[5] breaks on
-                // NAT'd states where parts[3] is the parenthesized natmap,
-                // so the dst/state would be "->" / "<right>" instead of
-                // "<right>" / "<state>". Find the arrow first; everything
-                // hangs off that.
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 5 {
-                    continue;
-                }
-                let arrow_idx = parts.iter().position(|p| *p == "->" || *p == "<-");
-                let Some(ai) = arrow_idx else { continue };
-                if ai + 2 >= parts.len() {
-                    continue;
-                }
-
-                let proto = parts.get(1).unwrap_or(&"").to_string();
-                let arrow = parts[ai];
-                // The state field is immediately after the arrow's right
-                // operand. ESTABLISHED:ESTABLISHED, FIN_WAIT_2, etc.
-                let state_str = parts[ai + 2].to_string();
-
-                // For `->` the left side is the originator (src) and the
-                // right is the destination. For `<-` it's reversed: the
-                // right side is the originator and the left is the dst.
-                // Either way, src_addr is whoever opened the connection.
-                let (lhs, rhs) = (parts[2], parts[ai + 1]);
-                let (src, dst) = if arrow == "->" {
-                    (lhs, rhs)
-                } else {
-                    (rhs, lhs)
-                };
-
-                let (src_addr, src_port) = parse_addr_port(src);
-                let (dst_addr, dst_port) = parse_addr_port(dst);
-
-                // First field is the interface in verbose output ("em0",
-                // "vtnet0"); "all"/"in"/"out" mean no interface tag.
-                let iface = parts
-                    .first()
-                    .filter(|s| {
-                        let s = *s;
-                        !matches!(*s, "all" | "in" | "out") && s.chars().any(|c| c.is_ascii_digit())
-                    })
-                    .map(|s| s.to_string());
-                current = Some(PfState {
-                    id: 0,
-                    protocol: proto,
-                    src_addr,
-                    src_port,
-                    dst_addr,
-                    dst_port,
-                    state: state_str,
-                    packets_in: 0,
-                    packets_out: 0,
-                    bytes_in: 0,
-                    bytes_out: 0,
-                    age_secs: 0,
-                    iface,
-                    rtable: None,
-                    direction: Some(if arrow == "<-" {
-                        crate::types::StateDirection::In
-                    } else {
-                        crate::types::StateDirection::Out
-                    }),
-                });
-            } else if let Some(ref mut s) = current {
-                // Detail line — extract bytes, packets, age
-                let trimmed = line.trim();
-                // Parse "NNN:NNN pkts, NNN:NNN bytes"
-                if let Some(pkts_pos) = trimmed.find(" pkts,") {
-                    // Walk back to find the pkts pair
-                    let before_pkts = &trimmed[..pkts_pos];
-                    if let Some(pair) = before_pkts
-                        .rsplit(", ")
-                        .next()
-                        .or(before_pkts.rsplit(' ').next())
-                    {
-                        let pair = pair.trim().trim_start_matches(", ");
-                        if let Some((a, b)) = pair.split_once(':') {
-                            s.packets_in = a.trim().parse().unwrap_or(0);
-                            s.packets_out = b.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(bytes_pos) = trimmed.find(" bytes") {
-                    let before_bytes = &trimmed[..bytes_pos];
-                    if let Some(pair) = before_bytes.rsplit(", ").next()
-                        && let Some((a, b)) = pair.split_once(':')
-                    {
-                        s.bytes_in = a.trim().parse().unwrap_or(0);
-                        s.bytes_out = b.trim().parse().unwrap_or(0);
-                    }
-                }
-                // Parse age
-                if let Some(age_pos) = trimmed.find("age ") {
-                    let age_str = &trimmed[age_pos + 4..];
-                    if let Some(comma) = age_str.find(',') {
-                        let duration = &age_str[..comma];
-                        let parts: Vec<&str> = duration.split(':').collect();
-                        if parts.len() == 3 {
-                            let h: u64 = parts[0].parse().unwrap_or(0);
-                            let m: u64 = parts[1].parse().unwrap_or(0);
-                            let sec: u64 = parts[2].parse().unwrap_or(0);
-                            s.age_secs = h * 3600 + m * 60 + sec;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(s) = current {
-            states.push(s);
-        }
-        Ok(states)
+        Ok(parse_states_vv(&out))
     }
 
     async fn get_stats(&self) -> Result<PfStats, PfError> {
@@ -587,8 +455,9 @@ impl PfBackend for PfIoctl {
         Ok(parse_killed_count(&out))
     }
 
-    async fn kill_states_matching(&self, src: &str, dst: &str) -> Result<u64, PfError> {
-        let out = pfctl(&["-k", src, "-k", dst]).await?;
+    async fn kill_state_by_id(&self, id: u64) -> Result<u64, PfError> {
+        let id = format!("{id:016x}");
+        let out = pfctl(&["-k", "id", "-k", &id]).await?;
         Ok(parse_killed_count(&out))
     }
 
@@ -622,6 +491,152 @@ impl PfBackend for PfIoctl {
         }
         Ok(killed)
     }
+}
+
+/// Parse `pfctl -ss -vv` output (one header line per state, indented
+/// detail lines below it).
+pub(crate) fn parse_states_vv(out: &str) -> Vec<PfState> {
+    // Parse pfctl -ss -vv output (multi-line per state):
+    // all tcp 192.168.1.1:12345 -> 10.0.0.1:443 ESTABLISHED:ESTABLISHED
+    //    age 00:20:53, expires in 05:00:00, 950:2935 pkts, 65306:3890325 bytes, ...
+    let mut states: Vec<PfState> = Vec::new();
+    let mut current: Option<PfState> = None;
+
+    for line in out.lines() {
+        if line.is_empty() || line.starts_with("No ") {
+            continue;
+        }
+
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            // New state line — save previous if any
+            if let Some(s) = current.take() {
+                states.push(s);
+            }
+
+            // Anchor on the direction arrow (`->` or `<-`). pfctl's
+            // header line shape is:
+            //   <iface_or_all> <proto> <left> [(<nat_map>)] <arrow> <right> <state>...
+            // Indexing fixed offsets like parts[4]/parts[5] breaks on
+            // NAT'd states where parts[3] is the parenthesized natmap,
+            // so the dst/state would be "->" / "<right>" instead of
+            // "<right>" / "<state>". Find the arrow first; everything
+            // hangs off that.
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let arrow_idx = parts.iter().position(|p| *p == "->" || *p == "<-");
+            let Some(ai) = arrow_idx else { continue };
+            if ai + 2 >= parts.len() {
+                continue;
+            }
+
+            let proto = parts.get(1).unwrap_or(&"").to_string();
+            let arrow = parts[ai];
+            // The state field is immediately after the arrow's right
+            // operand. ESTABLISHED:ESTABLISHED, FIN_WAIT_2, etc.
+            let state_str = parts[ai + 2].to_string();
+
+            // For `->` the left side is the originator (src) and the
+            // right is the destination. For `<-` it's reversed: the
+            // right side is the originator and the left is the dst.
+            // Either way, src_addr is whoever opened the connection.
+            let (lhs, rhs) = (parts[2], parts[ai + 1]);
+            let (src, dst) = if arrow == "->" {
+                (lhs, rhs)
+            } else {
+                (rhs, lhs)
+            };
+
+            let (src_addr, src_port) = parse_addr_port(src);
+            let (dst_addr, dst_port) = parse_addr_port(dst);
+
+            // First field is the interface in verbose output ("em0",
+            // "vtnet0"); "all"/"in"/"out" mean no interface tag.
+            let iface = parts
+                .first()
+                .filter(|s| {
+                    let s = *s;
+                    !matches!(*s, "all" | "in" | "out") && s.chars().any(|c| c.is_ascii_digit())
+                })
+                .map(|s| s.to_string());
+            current = Some(PfState {
+                id: 0,
+                protocol: proto,
+                src_addr,
+                src_port,
+                dst_addr,
+                dst_port,
+                state: state_str,
+                packets_in: 0,
+                packets_out: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                age_secs: 0,
+                iface,
+                rtable: None,
+                direction: Some(if arrow == "<-" {
+                    crate::types::StateDirection::In
+                } else {
+                    crate::types::StateDirection::Out
+                }),
+            });
+        } else if let Some(ref mut s) = current {
+            // Detail line — extract bytes, packets, age
+            let trimmed = line.trim();
+            // Parse "NNN:NNN pkts, NNN:NNN bytes"
+            if let Some(pkts_pos) = trimmed.find(" pkts,") {
+                // Walk back to find the pkts pair
+                let before_pkts = &trimmed[..pkts_pos];
+                if let Some(pair) = before_pkts
+                    .rsplit(", ")
+                    .next()
+                    .or(before_pkts.rsplit(' ').next())
+                {
+                    let pair = pair.trim().trim_start_matches(", ");
+                    if let Some((a, b)) = pair.split_once(':') {
+                        s.packets_in = a.trim().parse().unwrap_or(0);
+                        s.packets_out = b.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(bytes_pos) = trimmed.find(" bytes") {
+                let before_bytes = &trimmed[..bytes_pos];
+                if let Some(pair) = before_bytes.rsplit(", ").next()
+                    && let Some((a, b)) = pair.split_once(':')
+                {
+                    s.bytes_in = a.trim().parse().unwrap_or(0);
+                    s.bytes_out = b.trim().parse().unwrap_or(0);
+                }
+            }
+            // "id: 4823e84500000003 creatorid: 2c0bf8b1" — the handle
+            // `pfctl -k id -k <id>` kills exactly this state by.
+            if let Some(rest) = trimmed.strip_prefix("id: ")
+                && let Some(hex) = rest.split_whitespace().next()
+                && let Ok(id) = u64::from_str_radix(hex, 16)
+            {
+                s.id = id;
+            }
+            // Parse age
+            if let Some(age_pos) = trimmed.find("age ") {
+                let age_str = &trimmed[age_pos + 4..];
+                if let Some(comma) = age_str.find(',') {
+                    let duration = &age_str[..comma];
+                    let parts: Vec<&str> = duration.split(':').collect();
+                    if parts.len() == 3 {
+                        let h: u64 = parts[0].parse().unwrap_or(0);
+                        let m: u64 = parts[1].parse().unwrap_or(0);
+                        let sec: u64 = parts[2].parse().unwrap_or(0);
+                        s.age_secs = h * 3600 + m * 60 + sec;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s) = current {
+        states.push(s);
+    }
+    states
 }
 
 /// Parse `pfctl -sl` output: `<label> <evals> <packets> <bytes> …` per

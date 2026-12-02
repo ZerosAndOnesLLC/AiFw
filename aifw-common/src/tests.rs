@@ -916,6 +916,30 @@ mod tests {
     }
 
     #[test]
+    fn test_is_active_on_matches_is_active_at() {
+        let s = ScheduleSpec::parse("21:30-10:00", "sun,mon,tue,wed,thu", true).unwrap();
+        for (d, h, m) in [
+            (15, 9, 0),
+            (15, 14, 0),
+            (16, 22, 0),
+            (17, 9, 59),
+            (18, 9, 0),
+            (19, 23, 0),
+        ] {
+            let t = at(d, h, m);
+            use chrono::{Datelike, Timelike};
+            assert_eq!(
+                s.is_active_at(t),
+                s.is_active_on(
+                    t.weekday().num_days_from_monday() as u8,
+                    (t.hour() * 60 + t.minute()) as u16
+                ),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
     fn test_normalize_days_of_week() {
         assert_eq!(normalize_days_of_week("Fri, mon,FRI").unwrap(), "mon,fri");
         assert_eq!(
@@ -949,6 +973,11 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+        assert!(normalize_time_ranges("+8:00-17:00").is_err(), "no sign");
+        assert!(
+            normalize_time_ranges("008:00-17:00").is_err(),
+            "two digits max"
+        );
         let e = normalize_time_ranges("8am-5pm").unwrap_err();
         assert!(e.contains("8am-5pm"), "{e}");
     }

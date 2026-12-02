@@ -7,7 +7,7 @@
 //! `Local::now().naive_local()`), so windows follow the configured system
 //! timezone including DST shifts.
 
-use chrono::{Datelike, NaiveDateTime, Timelike, Weekday};
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use std::collections::HashMap;
 
 /// A parsed schedule: a day-of-week set plus minute-of-day ranges.
@@ -63,23 +63,26 @@ impl ScheduleSpec {
         })
     }
 
-    fn day_on(&self, day: Weekday) -> bool {
-        self.days[day.num_days_from_monday() as usize]
-    }
-
     /// Whether the schedule's window covers the given local time
     pub fn is_active_at(&self, now: NaiveDateTime) -> bool {
-        let day = now.weekday();
         let minute = (now.hour() * 60 + now.minute()) as u16;
+        self.is_active_on(now.weekday().num_days_from_monday() as u8, minute)
+    }
+
+    /// Clock-agnostic form of [`Self::is_active_at`]: `weekday` is days from
+    /// Monday (0..=6), `minute` the minute of the day (0..1440).
+    pub fn is_active_on(&self, weekday: u8, minute: u16) -> bool {
+        let day = usize::from(weekday % 7);
+        let prev = (day + 6) % 7;
         for &(start, end) in &self.ranges {
             let active = if start < end {
-                self.day_on(day) && minute >= start && minute < end
+                self.days[day] && minute >= start && minute < end
             } else if start > end {
                 // Overnight wrap: the pre-midnight half belongs to the listed
                 // day; the post-midnight half to the day after it.
-                (self.day_on(day) && minute >= start) || (self.day_on(day.pred()) && minute < end)
+                (self.days[day] && minute >= start) || (self.days[prev] && minute < end)
             } else {
-                self.day_on(day)
+                self.days[day]
             };
             if active {
                 return true;
@@ -149,6 +152,11 @@ pub fn normalize_time_ranges(ranges: &str) -> Result<String, String> {
 
 fn parse_minute(hm: &str) -> Option<u16> {
     let (h, m) = hm.trim().split_once(':')?;
+    // Digits only: `u16::from_str` would also accept a leading '+'.
+    let digits = |s: &str| !s.is_empty() && s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h) || !digits(m) {
+        return None;
+    }
     let h: u16 = h.parse().ok()?;
     let m: u16 = m.parse().ok()?;
     if h > 23 || m > 59 {

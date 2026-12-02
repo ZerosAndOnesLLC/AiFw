@@ -101,6 +101,33 @@ pub struct FirewallConfig {
     pub secrets: Option<crate::config_secrets::SecretsEnvelope>,
 }
 
+impl FirewallConfig {
+    /// Clear rule `schedule_id`s that name a schedule absent from the
+    /// `schedules` section (no-op when the section is `None`). A dangling
+    /// reference already makes the rule run unscheduled, so clearing it
+    /// keeps behaviour while keeping exports, rollback snapshots and HA
+    /// pushes self-consistent. Returns the ids of the rules changed.
+    pub fn clear_dangling_schedule_refs(&mut self) -> Vec<String> {
+        let Some(schedules) = &self.schedules else {
+            return Vec::new();
+        };
+        let ids: std::collections::HashSet<&str> = schedules.iter().map(|s| s.id.trim()).collect();
+        let mut cleared = Vec::new();
+        for rc in &mut self.rules {
+            let dangling = rc
+                .schedule_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|sid| sid.is_empty() || !ids.contains(sid));
+            if dangling {
+                rc.schedule_id = None;
+                cleared.push(rc.id.clone());
+            }
+        }
+        cleared
+    }
+}
+
 impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
@@ -331,7 +358,8 @@ impl FirewallConfig {
             let mut ids = std::collections::HashSet::new();
             let mut names = std::collections::HashSet::new();
             for sc in schedules {
-                if sc.id.trim().is_empty() || !ids.insert(sc.id.as_str()) {
+                // Restore stores trimmed ids/names, so compare them trimmed.
+                if sc.id.trim().is_empty() || !ids.insert(sc.id.trim()) {
                     return Err(format!("schedule {}: missing or duplicate id", sc.name));
                 }
                 if sc.name.trim().is_empty() || !names.insert(sc.name.trim()) {
@@ -342,17 +370,10 @@ impl FirewallConfig {
                 aifw_common::schedule::normalize_days_of_week(&sc.days_of_week)
                     .map_err(|e| format!("schedule {}: {e}", sc.name))?;
             }
-            for rc in &self.rules {
-                if let Some(sid) = rc.schedule_id.as_deref().map(str::trim)
-                    && !sid.is_empty()
-                    && !ids.contains(sid)
-                {
-                    return Err(format!(
-                        "rule {}: references schedule {sid}, which is not in this config",
-                        rc.id
-                    ));
-                }
-            }
+            // Rules referencing a schedule missing from this section are
+            // not an error: the reference is dangling (the rule already runs
+            // unscheduled) and restore clears it — see
+            // `clear_dangling_schedule_refs`.
         }
         if let Some(plugins) = &self.plugins {
             if plugins.len() > 256 {

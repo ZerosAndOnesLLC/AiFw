@@ -728,9 +728,10 @@ async fn test_schedule_active_now_and_clock() {
         .await
         .json();
     let c = &clock["data"];
+    // Name and offset come from the same (system) clock.
     assert_eq!(
-        c["timezone"], "UTC",
-        "default when Settings → General is unset"
+        c["timezone"].as_str(),
+        jiff::ZonedDateTime::now().time_zone().iana_name()
     );
     assert_eq!(
         c["utc_offset_minutes"].as_i64().unwrap(),
