@@ -94,6 +94,12 @@ export function BackendTlsModal({ editing, form, setForm, submitting, onCancel, 
           </div>
         )}
 
+        {Object.keys(form.extra).length > 0 && (
+          <p className="text-[11px] text-[var(--text-muted)]">
+            Also kept as-is (set via API/CLI): {Object.keys(form.extra).join(", ")}
+          </p>
+        )}
+
         <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
           <input
             type="checkbox"

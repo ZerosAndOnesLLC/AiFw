@@ -1295,6 +1295,9 @@ async fn ensure_rc_services_enabled() {
     // the dominant case during a transitional upgrade where the running
     // updater predates `libexec/` iteration.
     aifw_core::updater::ensure_libexec_scripts().await;
+    // The TrafficCop 2.0 config rewrite needs the aifw-sudo-write helper
+    // just (re)installed above; retry it now if startup couldn't.
+    reverse_proxy::retry_pending_rewrite(&pool).await;
     // SEC-C1: runtime sudoers patching removed. The /usr/sbin/daemon -f
     // grant is now shipped in the canonical sudoers file written at
     // install time by deploy.sh / aifw-setup. Appliances that upgrade

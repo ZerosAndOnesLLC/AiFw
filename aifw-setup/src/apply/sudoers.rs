@@ -478,7 +478,7 @@ mod sudoers_tests {
                 "/usr/local/etc/aifw/daemon.key".into(),
             ),
             (
-                "aifw-api reverse_proxy.rs / aifw-cli trafficcop config",
+                "aifw-api reverse_proxy_v2/apply.rs / aifw-cli trafficcop config",
                 "/usr/local/etc/trafficcop/config.yaml".into(),
             ),
             (
@@ -532,7 +532,7 @@ mod sudoers_tests {
             ("aifw-api/src/main.rs", 1),
             ("aifw-api/src/dhcp.rs", 1),
             ("aifw-api/src/cluster.rs", 1),
-            ("aifw-api/src/reverse_proxy.rs", 1),
+            ("aifw-api/src/reverse_proxy_v2/apply.rs", 1),
             ("aifw-core/src/pf_tuning.rs", 1),
             ("aifw-core/src/ipsec.rs", 1),
             ("aifw-core/src/log_rotation.rs", 1),

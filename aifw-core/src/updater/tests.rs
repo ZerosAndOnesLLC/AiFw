@@ -498,3 +498,23 @@ fn embedded_manifest_parses() {
     assert!(!m.packages.is_empty());
     assert!(!all_binaries().is_empty());
 }
+
+#[test]
+fn restart_script_order_matches_restartable_services() {
+    // The API update path runs aifw-restart.sh; the CLI path walks
+    // RESTARTABLE_SERVICES. Both must restart in the same order (trafficcop
+    // after aifw_api so the API can migrate its config first).
+    let line = EMBEDDED_RESTART_SH
+        .lines()
+        .find(|l| l.trim_start().starts_with("for svc in "))
+        .expect("restart loop");
+    let script: Vec<&str> = line
+        .trim_start()
+        .trim_start_matches("for svc in ")
+        .trim_end_matches("; do")
+        .split_whitespace()
+        .collect();
+    assert_eq!(script, super::services::RESTARTABLE_SERVICES);
+    let pos = |s: &str| script.iter().position(|x| *x == s).unwrap();
+    assert!(pos("trafficcop") > pos("aifw_api"));
+}

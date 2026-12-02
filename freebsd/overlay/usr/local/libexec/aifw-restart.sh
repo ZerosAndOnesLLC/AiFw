@@ -105,10 +105,13 @@ done
 #  - companions first (cheapest, isolated)
 #  - aifw_daemon next
 #  - aifw_ids before aifw_api (aifw_api REQUIREs aifw_ids)
-#  - aifw_api last so HTTP stays up as long as possible
-#  - aifw_watchdog last-last so it doesn't observe the api down and
+#  - aifw_api late so HTTP stays up as long as possible
+#  - trafficcop after aifw_api: the API rewrites config.yaml for the
+#    installed TrafficCop on start (e.g. the 1.x -> 2.0 migration)
+#  - aifw_watchdog last so it doesn't observe the api down and
 #    redundantly try to start it during the bounce window
-for svc in rdns rdhcpd rtime trafficcop aifw_daemon aifw_ids aifw_api aifw_watchdog; do
+# (keep in sync with RESTARTABLE_SERVICES in aifw-core updater/services.rs)
+for svc in rdns rdhcpd rtime aifw_daemon aifw_ids aifw_api trafficcop aifw_watchdog; do
     log "restarting ${svc}"
     if /usr/sbin/service "${svc}" restart >> "$LOG" 2>&1; then
         log "${svc} restart ok"

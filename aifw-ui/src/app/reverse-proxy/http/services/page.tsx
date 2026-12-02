@@ -711,7 +711,9 @@ export default function HttpServicesPage() {
     const body = {
       name: formName.trim(),
       service_type: formType,
-      config_json: JSON.stringify(formConfig),
+      // "" means "no backend TLS profile": omit it rather than store a
+      // reference TrafficCop would look up.
+      config_json: JSON.stringify(formConfig, (k, v) => (k === "serversTransport" && v === "" ? undefined : v)),
       enabled: formEnabled,
     };
 
