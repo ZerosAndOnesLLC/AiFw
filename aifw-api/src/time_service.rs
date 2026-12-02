@@ -187,6 +187,26 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
+    // rtimed has never implemented NTS, so NTS flags only ever claimed a
+    // protection that wasn't there (older installs seeded Cloudflare as NTS).
+    // Clear them: nothing renders them, and a hidden flag shouldn't silently
+    // take effect if NTS support arrives later — the operator should opt in.
+    let cleared = sqlx::query("UPDATE ntp_sources SET nts = 0 WHERE nts != 0")
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if cleared > 0 {
+        tracing::info!(
+            sources = cleared,
+            "time_service: cleared unsupported NTS flags"
+        );
+    }
+    sqlx::query(
+        "UPDATE time_config SET value = 'false' WHERE key = 'nts_enabled' AND value != 'false'",
+    )
+    .execute(pool)
+    .await?;
+
     // Upgrade stale-default values from older installs. The shipped default
     // for clock_panic_threshold_ms used to be 1000 (1s), tight enough that a
     // VM suspend would strand the clock past the panic clamp and force the
@@ -714,7 +734,7 @@ async fn generate_rtime_config(pool: &SqlitePool) -> String {
     // [ntp.nts]
     toml.push_str("[ntp.nts]\n");
     // Always off: rtimed has no NTS server yet (enabling it only logs an
-    // error). The stored setting is kept for when it ships.
+    // error).
     toml.push_str("enabled = false\n");
     toml.push_str(&format!("ke_listen = \"{}\"\n", c.nts_ke_listen));
     if !c.nts_certificate.is_empty() {
@@ -777,6 +797,15 @@ mod rtime_config_tests {
         );
         // Sources still render (polled over plain NTPv4).
         assert!(toml.contains("address = \"time.cloudflare.com\""));
+
+        // Existing installs: the next start clears the unsupported flags.
+        migrate(&pool).await.unwrap();
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ntp_sources WHERE nts != 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(!load_config(&pool).await.nts_enabled);
 
         // Fresh installs no longer claim Cloudflare is NTS.
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();

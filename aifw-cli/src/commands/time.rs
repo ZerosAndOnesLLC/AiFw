@@ -20,8 +20,8 @@ pub enum TimeCmd {
     /// Add an upstream NTP server
     AddSource {
         address: String,
-        /// Mark the source for NTS. Stored only: rTIME doesn't support NTS
-        /// yet, so the source is polled with standard NTPv4.
+        /// Not supported: rTIME has no NTS yet, so sources are always polled
+        /// with standard NTPv4 (the flag is ignored).
         #[arg(long)]
         nts: bool,
     },
