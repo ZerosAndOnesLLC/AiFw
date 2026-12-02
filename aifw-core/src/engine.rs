@@ -82,8 +82,9 @@ impl RuleEngine {
     /// Validate and insert a rule; the rule row and its audit entry commit
     /// in one transaction. pf is untouched until [`Self::apply_rules`].
     /// Fails on validation or DB errors.
-    pub async fn add(&self, rule: Rule) -> Result<Rule> {
+    pub async fn add(&self, mut rule: Rule) -> Result<Rule> {
         validate_rule(&rule)?;
+        self.check_schedule_ref(&mut rule).await?;
         let pf_syntax = rule.to_pf_rule(&self.anchor);
         // PERF-H6 (#350): mutation + audit row commit together — one fsync
         // instead of two per rule change.
@@ -118,8 +119,9 @@ impl RuleEngine {
     /// Validate and update a rule; the update and its audit entry commit in
     /// one transaction. Fails with `NotFound` for an unknown id. pf is
     /// untouched until [`Self::apply_rules`].
-    pub async fn update(&self, rule: Rule) -> Result<()> {
+    pub async fn update(&self, mut rule: Rule) -> Result<()> {
         validate_rule(&rule)?;
+        self.check_schedule_ref(&mut rule).await?;
         let mut tx = self.db.pool().begin().await?;
         Database::update_rule_on(&mut *tx, &rule).await?;
         AuditLog::log_on(
@@ -150,6 +152,31 @@ impl RuleEngine {
         .await?;
         tx.commit().await?;
         tracing::info!(%id, "rule deleted");
+        Ok(())
+    }
+
+    /// Normalize and verify a rule's schedule reference: blank means "no
+    /// schedule", and a non-blank id must name an existing schedule. A
+    /// dangling reference would fail open (rule always on), so refuse it at
+    /// write time instead of letting the time window silently vanish.
+    async fn check_schedule_ref(&self, rule: &mut Rule) -> Result<()> {
+        rule.schedule_id = rule
+            .schedule_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(id) = rule.schedule_id.as_deref() else {
+            return Ok(());
+        };
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM schedules WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await?;
+        if exists.is_none() {
+            return Err(AifwError::Validation(format!(
+                "schedule {id} does not exist"
+            )));
+        }
         Ok(())
     }
 

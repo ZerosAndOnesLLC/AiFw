@@ -191,7 +191,11 @@ pub async fn create_rule(
         };
     }
 
-    rule.schedule_id = req.schedule_id;
+    // Blank clears; RuleEngine::add/update verify the schedule exists.
+    rule.schedule_id = req
+        .schedule_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     rule.gateway = validate_gateway_ref(&state, req.gateway).await?;
     // Create honours `status` like update does (a rule added as disabled
     // must not go live on the next apply).
@@ -282,7 +286,11 @@ pub async fn update_rule(
             _ => return Err(bad_request()),
         };
     }
-    rule.schedule_id = req.schedule_id;
+    // Blank clears; RuleEngine::add/update verify the schedule exists.
+    rule.schedule_id = req
+        .schedule_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     rule.gateway = validate_gateway_ref(&state, req.gateway).await?;
     rule.updated_at = chrono::Utc::now();
 

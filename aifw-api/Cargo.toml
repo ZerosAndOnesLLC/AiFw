@@ -53,7 +53,7 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 flate2 = "1"
 rcgen = { workspace = true }
 serde_yaml_ng = "0.10"
-time = { workspace = true }
+time = { workspace = true, features = ["formatting"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }

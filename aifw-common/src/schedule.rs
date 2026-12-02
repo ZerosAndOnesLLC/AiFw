@@ -39,18 +39,13 @@ impl ScheduleSpec {
     pub fn parse(time_ranges: &str, days_of_week: &str, enabled: bool) -> Option<Self> {
         let mut days = [false; 7];
         for d in days_of_week.split(',') {
-            let idx = match d.trim() {
-                "mon" => 0,
-                "tue" => 1,
-                "wed" => 2,
-                "thu" => 3,
-                "fri" => 4,
-                "sat" => 5,
-                "sun" => 6,
-                "" => continue,
-                _ => return None,
-            };
-            days[idx] = true;
+            let d = d.trim();
+            if d.is_empty() {
+                continue;
+            }
+            // Case-insensitive: rows written before the API normalized input
+            // may hold "Mon" (the UI sent capitalized day names).
+            days[day_index(d)?] = true;
         }
         let mut ranges = Vec::new();
         for range in time_ranges.split(',') {
@@ -92,6 +87,64 @@ impl ScheduleSpec {
         }
         false
     }
+}
+
+/// Canonical day tokens, Monday first (index = `num_days_from_monday`).
+pub const DAYS_OF_WEEK: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// Index of a day token in [`DAYS_OF_WEEK`], case-insensitive.
+fn day_index(d: &str) -> Option<usize> {
+    DAYS_OF_WEEK
+        .iter()
+        .position(|v| v.eq_ignore_ascii_case(d.trim()))
+}
+
+/// Normalize a comma-separated day list to the storage format: lowercase,
+/// trimmed, de-duplicated, Monday-first (`"Fri, mon,FRI"` → `"mon,fri"`).
+/// Errors name the offending token so callers can show it.
+pub fn normalize_days_of_week(days: &str) -> Result<String, String> {
+    let mut set = [false; 7];
+    for d in days.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        let idx = day_index(d).ok_or_else(|| {
+            format!(
+                "invalid day '{d}': expected one of {}",
+                DAYS_OF_WEEK.join(", ")
+            )
+        })?;
+        set[idx] = true;
+    }
+    if !set.contains(&true) {
+        return Err("at least one day of the week is required".to_string());
+    }
+    Ok(DAYS_OF_WEEK
+        .iter()
+        .zip(set)
+        .filter_map(|(d, on)| on.then_some(*d))
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// Normalize a comma-separated time-range list to the storage format:
+/// zero-padded `HH:MM-HH:MM` entries (`" 8:00-17:00"` → `"08:00-17:00"`).
+pub fn normalize_time_ranges(ranges: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    for range in ranges.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+        let invalid = || format!("invalid time range '{range}': expected HH:MM-HH:MM (24-hour)");
+        let (start, end) = range.split_once('-').ok_or_else(invalid)?;
+        let start = parse_minute(start).ok_or_else(invalid)?;
+        let end = parse_minute(end).ok_or_else(invalid)?;
+        out.push(format!(
+            "{:02}:{:02}-{:02}:{:02}",
+            start / 60,
+            start % 60,
+            end / 60,
+            end % 60
+        ));
+    }
+    if out.is_empty() {
+        return Err("at least one time range is required".to_string());
+    }
+    Ok(out.join(","))
 }
 
 fn parse_minute(hm: &str) -> Option<u16> {

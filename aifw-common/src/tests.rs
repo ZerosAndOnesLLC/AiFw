@@ -5,7 +5,9 @@ mod tests {
     use crate::nat::*;
     use crate::ratelimit::*;
     use crate::rule::*;
-    use crate::schedule::{ScheduleSpec, rule_schedule_active};
+    use crate::schedule::{
+        ScheduleSpec, normalize_days_of_week, normalize_time_ranges, rule_schedule_active,
+    };
     use crate::tls::*;
     use crate::types::*;
     use crate::vpn::*;
@@ -899,6 +901,56 @@ mod tests {
         assert!(ScheduleSpec::parse("08:00-17:60", "mon", true).is_none());
         assert!(ScheduleSpec::parse("08:00", "mon", true).is_none());
         assert!(ScheduleSpec::parse("08:00-17:00", "monday", true).is_none());
+    }
+
+    #[test]
+    fn test_schedule_parse_days_case_insensitive() {
+        // Rows saved by older UIs hold capitalized day names.
+        let s = ScheduleSpec::parse("08:00-17:00", "Mon,WED, fri", true).unwrap();
+        assert_eq!(
+            s,
+            ScheduleSpec::parse("08:00-17:00", "mon,wed,fri", true).unwrap()
+        );
+        assert!(s.is_active_at(at(15, 9, 0))); // Wed
+        assert!(!s.is_active_at(at(16, 9, 0))); // Thu
+    }
+
+    #[test]
+    fn test_normalize_days_of_week() {
+        assert_eq!(normalize_days_of_week("Fri, mon,FRI").unwrap(), "mon,fri");
+        assert_eq!(
+            normalize_days_of_week("Sun,Sat,Fri,Thu,Wed,Tue,Mon").unwrap(),
+            "mon,tue,wed,thu,fri,sat,sun"
+        );
+        let e = normalize_days_of_week("mon,Funday").unwrap_err();
+        assert!(e.contains("Funday"), "{e}");
+        assert!(normalize_days_of_week("monday").is_err());
+        assert!(normalize_days_of_week("").is_err());
+        assert!(normalize_days_of_week(" , ").is_err());
+    }
+
+    #[test]
+    fn test_normalize_time_ranges() {
+        assert_eq!(
+            normalize_time_ranges(" 8:00-12:00, 13:00-17:5 ").unwrap(),
+            "08:00-12:00,13:00-17:05"
+        );
+        assert_eq!(normalize_time_ranges("22:00-06:00").unwrap(), "22:00-06:00");
+        for bad in [
+            "",
+            "08:00",
+            "8am-5pm",
+            "24:00-01:00",
+            "08:00-17:60",
+            "08:00-12:00-13:00",
+        ] {
+            assert!(
+                normalize_time_ranges(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let e = normalize_time_ranges("8am-5pm").unwrap_err();
+        assert!(e.contains("8am-5pm"), "{e}");
     }
 
     #[test]

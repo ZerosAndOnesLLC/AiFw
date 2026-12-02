@@ -87,6 +87,13 @@ pub struct FirewallConfig {
     /// predates plugins; restore then leaves plugin config untouched.
     #[serde(default)]
     pub plugins: Option<Vec<PluginConfigEntry>>,
+    /// Rule time schedules (the `schedules` table) that `rules[].schedule_id`
+    /// references. `None` = backup predates the section; restore then leaves
+    /// the box's schedules untouched. Without this section a restored or
+    /// HA-synced rule kept its `schedule_id` but lost the window it pointed
+    /// at, and so ran around the clock.
+    #[serde(default)]
+    pub schedules: Option<Vec<ScheduleConfig>>,
     /// KDF envelope present only while the config's secret fields are
     /// passphrase-wrapped for export (#313, `aifw_core::config_secrets`).
     /// Never set on a config that is applied to the box.
@@ -116,9 +123,33 @@ impl Default for FirewallConfig {
             syslog: None,
             log_rotation: None,
             plugins: None,
+            schedules: None,
             secrets: None,
         }
     }
+}
+
+/// A rule time schedule as captured in a config snapshot. Stored in the
+/// canonical form `aifw_common::schedule` normalizes to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleConfig {
+    /// Schedule ID referenced by `RuleConfig::schedule_id`
+    pub id: String,
+    /// Unique display name
+    pub name: String,
+    /// Optional free-form note
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Comma-separated `HH:MM-HH:MM` windows
+    pub time_ranges: String,
+    /// Comma-separated lowercase day tokens (`mon`..`sun`)
+    pub days_of_week: String,
+    /// Disabled schedules don't constrain their rules
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Original creation timestamp (RFC 3339)
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 /// One plugin's configuration as captured in a config snapshot. Settings
@@ -292,6 +323,36 @@ impl FirewallConfig {
         }
         if let Some(l) = &self.log_rotation {
             l.validate().map_err(|e| format!("log_rotation: {e}"))?;
+        }
+        if let Some(schedules) = &self.schedules {
+            if schedules.len() > 10_000 {
+                return Err("schedules: too many entries".to_string());
+            }
+            let mut ids = std::collections::HashSet::new();
+            let mut names = std::collections::HashSet::new();
+            for sc in schedules {
+                if sc.id.trim().is_empty() || !ids.insert(sc.id.as_str()) {
+                    return Err(format!("schedule {}: missing or duplicate id", sc.name));
+                }
+                if sc.name.trim().is_empty() || !names.insert(sc.name.trim()) {
+                    return Err(format!("schedule {}: missing or duplicate name", sc.id));
+                }
+                aifw_common::schedule::normalize_time_ranges(&sc.time_ranges)
+                    .map_err(|e| format!("schedule {}: {e}", sc.name))?;
+                aifw_common::schedule::normalize_days_of_week(&sc.days_of_week)
+                    .map_err(|e| format!("schedule {}: {e}", sc.name))?;
+            }
+            for rc in &self.rules {
+                if let Some(sid) = rc.schedule_id.as_deref().map(str::trim)
+                    && !sid.is_empty()
+                    && !ids.contains(sid)
+                {
+                    return Err(format!(
+                        "rule {}: references schedule {sid}, which is not in this config",
+                        rc.id
+                    ));
+                }
+            }
         }
         if let Some(plugins) = &self.plugins {
             if plugins.len() > 256 {

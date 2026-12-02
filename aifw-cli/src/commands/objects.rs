@@ -17,7 +17,7 @@ fn csv(s: &str) -> Vec<String> {
         .collect()
 }
 
-async fn find(
+pub(crate) async fn find(
     client: &aifw_client::Client,
     path: &str,
     key: &str,
@@ -31,7 +31,7 @@ async fn find(
         .ok_or_else(|| aifw_client::ClientError::NotFound(format!("{what} {key}")).into())
 }
 
-fn id_str(v: &Value) -> String {
+pub(crate) fn id_str(v: &Value) -> String {
     v["id"]
         .as_str()
         .map_or_else(|| v["id"].to_string(), str::to_string)

@@ -23,7 +23,22 @@ interface ScheduleForm {
   enabled: boolean;
 }
 
-const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+// `value` is the API storage token (lowercase); `label` is display only.
+const DAYS = [
+  { value: "mon", label: "Mon" },
+  { value: "tue", label: "Tue" },
+  { value: "wed", label: "Wed" },
+  { value: "thu", label: "Thu" },
+  { value: "fri", label: "Fri" },
+  { value: "sat", label: "Sat" },
+  { value: "sun", label: "Sun" },
+];
+
+/** Split a comma-separated API field (or pass through an array). */
+const splitList = (v: unknown): string[] =>
+  (Array.isArray(v) ? (v as string[]) : String(v || "").split(","))
+    .map((x) => x.trim())
+    .filter(Boolean);
 
 const defaultForm: ScheduleForm = {
   name: "",
@@ -41,6 +56,9 @@ export default function SchedulesPage() {
   const [form, setForm] = useState<ScheduleForm>(defaultForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Save errors render inside the modal — the page banner sits behind the
+  // backdrop and can't be read while the form is open.
+  const [formError, setFormError] = useState<string | null>(null);
 
   const fetchSchedules = useCallback(async () => {
     try {
@@ -49,8 +67,9 @@ export default function SchedulesPage() {
       // Normalize: API returns time_ranges/days_of_week as comma-separated strings
       const normalized: Schedule[] = (res.data || []).map((s) => ({
         ...s,
-        time_ranges: Array.isArray(s.time_ranges) ? s.time_ranges as string[] : String(s.time_ranges || "").split(",").filter(Boolean),
-        days_of_week: Array.isArray(s.days_of_week) ? s.days_of_week as string[] : String(s.days_of_week || "").split(",").filter(Boolean),
+        time_ranges: splitList(s.time_ranges),
+        // Lowercase so rows stored by older builds ("Mon") still match DAYS
+        days_of_week: splitList(s.days_of_week).map((d) => d.toLowerCase()),
       } as Schedule));
       setSchedules(normalized);
     } catch (err) {
@@ -67,11 +86,11 @@ export default function SchedulesPage() {
   const handleSubmit = async () => {
     if (submitting) return;
     if (!form.name.trim()) {
-      setError("Name is required");
+      setFormError("Name is required");
       return;
     }
     setSubmitting(true);
-    setError(null);
+    setFormError(null);
 
     try {
       const body = {
@@ -93,7 +112,7 @@ export default function SchedulesPage() {
       setShowModal(false);
       await fetchSchedules();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save schedule");
+      setFormError(err instanceof Error ? err.message : "Failed to save schedule");
     } finally {
       setSubmitting(false);
     }
@@ -108,11 +127,12 @@ export default function SchedulesPage() {
       enabled: schedule.enabled,
     });
     setEditingId(schedule.id);
+    setFormError(null);
     setShowModal(true);
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this schedule?")) return;
+    if (!confirm("Delete this schedule? Rules using it will no longer be time-limited and will apply at all times.")) return;
     setError(null);
     try {
       await api.delete(`/api/v1/schedules/${id}`);
@@ -189,6 +209,7 @@ export default function SchedulesPage() {
           onClick={() => {
             setForm(defaultForm);
             setEditingId(null);
+            setFormError(null);
             setShowModal(true);
           }}
           className="flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-colors"
@@ -258,18 +279,19 @@ export default function SchedulesPage() {
                     </td>
                     <td className="py-3 px-4">
                       <div className="flex gap-1">
-                        {DAYS.map((day) => {
-                          const isActive = schedule.days_of_week?.includes(day);
+                        {DAYS.map(({ value, label }) => {
+                          const isActive = schedule.days_of_week?.includes(value);
                           return (
                             <span
-                              key={day}
+                              key={value}
+                              title={label}
                               className={`inline-flex items-center justify-center w-7 h-6 rounded text-[10px] font-medium ${
                                 isActive
                                   ? "bg-blue-600/30 text-blue-400 border border-blue-500/30"
                                   : "bg-gray-700/50 text-gray-600 border border-gray-700"
                               }`}
                             >
-                              {day.charAt(0)}
+                              {label.charAt(0)}
                             </span>
                           );
                         })}
@@ -333,6 +355,14 @@ export default function SchedulesPage() {
             </div>
 
             <div className="p-6 space-y-5">
+              {formError && (
+                <div
+                  role="alert"
+                  className="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-sm text-red-400"
+                >
+                  {formError}
+                </div>
+              )}
               {/* Name */}
               <div>
                 <label className={labelClass}>Name *</label>
@@ -399,19 +429,21 @@ export default function SchedulesPage() {
               <div>
                 <label className={labelClass}>Days of Week</label>
                 <div className="flex gap-2 flex-wrap">
-                  {DAYS.map((day) => {
-                    const isActive = form.days_of_week.includes(day);
+                  {DAYS.map(({ value, label }) => {
+                    const isActive = form.days_of_week.includes(value);
                     return (
                       <button
-                        key={day}
-                        onClick={() => toggleDay(day)}
+                        key={value}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => toggleDay(value)}
                         className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors border ${
                           isActive
                             ? "bg-blue-600 text-white border-blue-500"
                             : "bg-gray-900 text-gray-400 border-gray-700 hover:border-gray-600 hover:text-gray-300"
                         }`}
                       >
-                        {day}
+                        {label}
                       </button>
                     );
                   })}

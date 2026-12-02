@@ -384,6 +384,14 @@ pub(crate) async fn capture_runtime_snapshot(state: &AppState) -> Result<String,
     let nat_rules = state.nat_engine.list().await.map_err(|_| internal())?;
     let aliases = build_aliases_section(state).await;
     let static_routes = build_static_routes_section(&state.pool).await;
+    // Rules carry schedule_id, so the windows they point at must roll back
+    // with them.
+    let schedules = crate::routes::schedules::export_section(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "runtime snapshot: reading schedules failed");
+            internal()
+        })?;
 
     let snapshot = FirewallConfig {
         rules: rules
@@ -437,6 +445,7 @@ pub(crate) async fn capture_runtime_snapshot(state: &AppState) -> Result<String,
             .collect(),
         aliases,
         static_routes,
+        schedules: Some(schedules),
         ..Default::default()
     };
     serde_json::to_string(&snapshot).map_err(|_| internal())
@@ -844,6 +853,14 @@ pub(crate) async fn build_current_config(state: &AppState) -> Result<FirewallCon
         aliases: build_aliases_section(state).await,
         static_routes: build_static_routes_section(&state.pool).await,
         dns_resolver: Some(crate::dns_resolver::load_config(&state.pool).await),
+        schedules: Some(
+            crate::routes::schedules::export_section(&state.pool)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "config build: reading schedules failed");
+                    internal()
+                })?,
+        ),
         syslog: Some(aifw_common::syslog::load(&state.pool).await),
         log_rotation: Some(aifw_core::log_rotation::load(&state.pool).await),
         plugins: Some(
@@ -2325,6 +2342,16 @@ pub(crate) async fn apply_firewall_config_mode(
     // rDHCP service regen runs after commit)
     apply_dhcp_section_db(&mut tx, &config.dhcp, cluster_sync).await?;
 
+    // Rule schedules. `None` = backup predates the section; leave the box's
+    // schedules untouched. Inserted in the same transaction as the rules
+    // that reference them, so pf never sees one without the other.
+    if let Some(section) = &config.schedules {
+        let n = crate::routes::schedules::restore_section(&mut tx, section)
+            .await
+            .map_err(|e| apply_fail("schedules restore", e))?;
+        inserted.insert("schedules", n);
+    }
+
     // DNS resolver settings (#589). `None` = backup predates the section;
     // leave the box's resolver config untouched instead of resetting it to
     // defaults. Service regen runs after commit.
@@ -2397,6 +2424,7 @@ pub(crate) async fn apply_firewall_config_mode(
         "nat_rules",
         "aliases",
         "static_routes",
+        "schedules",
         "geoip_rules",
         "wg_tunnels",
         "wg_peers",
@@ -2410,6 +2438,9 @@ pub(crate) async fn apply_firewall_config_mode(
     ] {
         if keep_local_ha && table == "cluster_nodes" {
             continue;
+        }
+        if table == "schedules" && config.schedules.is_none() {
+            continue; // section absent: table deliberately left untouched
         }
         let expected = inserted.get(table).copied().unwrap_or(0);
         let (count,): (i64,) =
