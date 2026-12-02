@@ -88,7 +88,6 @@ export default function TimeServicePage() {
 
   // New source form
   const [newAddr, setNewAddr] = useState("");
-  const [newNts, setNewNts] = useState(false);
   const [newMinPoll, setNewMinPoll] = useState(4);
   const [newMaxPoll, setNewMaxPoll] = useState(10);
 
@@ -125,12 +124,6 @@ export default function TimeServicePage() {
     const e: Record<string, string> = {};
     const la = validateListenAddr(config.ntp_listen);
     if (la) e.ntp_listen = la;
-    if (config.nts_enabled) {
-      const nla = validateListenAddr(config.nts_ke_listen);
-      if (nla) e.nts_ke_listen = nla;
-      if (!config.nts_certificate) e.nts_certificate = "Certificate path required when NTS enabled";
-      if (!config.nts_private_key) e.nts_private_key = "Private key path required when NTS enabled";
-    }
     if (config.metrics_enabled) { const ml = validateListenAddr(config.metrics_listen); if (ml) e.metrics_listen = ml; }
     if (config.management_enabled) { const ml = validateListenAddr(config.management_listen); if (ml) e.management_listen = ml; }
     if (config.clock_step_threshold_ms <= 0) e.clock_step = "Must be > 0";
@@ -184,8 +177,8 @@ export default function TimeServicePage() {
     const pollErr = validatePollRange(newMinPoll, newMaxPoll);
     if (pollErr) { setErrors({ ...errors, newSource: pollErr }); return; }
     try {
-      await api.post("/api/v1/time/sources", { address: newAddr, nts: newNts, min_poll: newMinPoll, max_poll: newMaxPoll, enabled: true });
-      setNewAddr(""); setNewNts(false); setNewMinPoll(4); setNewMaxPoll(10);
+      await api.post("/api/v1/time/sources", { address: newAddr, nts: false, min_poll: newMinPoll, max_poll: newMaxPoll, enabled: true });
+      setNewAddr(""); setNewMinPoll(4); setNewMaxPoll(10);
       setErrors({});
       fetchSources();
     } catch { /* */ }
@@ -358,7 +351,6 @@ export default function TimeServicePage() {
             <thead>
               <tr className="border-b border-gray-700">
                 <th className="text-left py-2 px-2 text-gray-500 uppercase text-[10px]">Address</th>
-                <th className="text-left py-2 px-2 text-gray-500 uppercase text-[10px]">NTS</th>
                 <th className="text-left py-2 px-2 text-gray-500 uppercase text-[10px]">Min Poll</th>
                 <th className="text-left py-2 px-2 text-gray-500 uppercase text-[10px]">Max Poll</th>
                 <th className="text-left py-2 px-2 text-gray-500 uppercase text-[10px]">Enabled</th>
@@ -369,7 +361,6 @@ export default function TimeServicePage() {
               {sources.map(s => (
                 <tr key={s.id} className="border-b border-gray-700/30 hover:bg-gray-700/20">
                   <td className="py-1.5 px-2 font-mono text-white">{s.address}</td>
-                  <td className="py-1.5 px-2">{s.nts ? <span className="text-green-400">Yes</span> : <span className="text-gray-500">No</span>}</td>
                   <td className="py-1.5 px-2 text-gray-300">{s.min_poll} ({Math.pow(2, s.min_poll)}s)</td>
                   <td className="py-1.5 px-2 text-gray-300">{s.max_poll} ({Math.pow(2, s.max_poll)}s)</td>
                   <td className="py-1.5 px-2">
@@ -399,43 +390,18 @@ export default function TimeServicePage() {
             <span className={labelCls}>Max</span>
             <input type="number" min="1" max="17" value={newMaxPoll} onChange={e => setNewMaxPoll(parseInt(e.target.value) || 10)} className={inputCls} />
           </div>
-          <label className="flex items-center gap-1 text-xs text-gray-400 pb-1">
-            <input type="checkbox" checked={newNts} onChange={e => setNewNts(e.target.checked)} className="accent-blue-500" />
-            NTS
-          </label>
           <button onClick={addSource} className="px-3 py-1.5 text-xs bg-green-600 hover:bg-green-700 text-white rounded whitespace-nowrap">Add Source</button>
         </div>
         {errors.newSource && <div className={errCls}>{errors.newSource}</div>}
       </div>
 
-      {/* NTS (Network Time Security) */}
+      {/* NTS (Network Time Security) — not available in rTIME yet */}
       <div className={sectionCls}>
-        <div className={headCls}>
-          Network Time Security (NTS)
-          <label className="flex items-center gap-2 text-xs text-gray-400 font-normal ml-auto">
-            <input type="checkbox" checked={config.nts_enabled} onChange={e => setConfig({ ...config, nts_enabled: e.target.checked })} className="accent-blue-500" />
-            Enabled
-          </label>
-        </div>
-        {config.nts_enabled && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <span className={labelCls}>NTS-KE Listen Address</span>
-              <input type="text" value={config.nts_ke_listen} onChange={e => setConfig({ ...config, nts_ke_listen: e.target.value })} className={inputCls} placeholder="0.0.0.0:4460" />
-              {errors.nts_ke_listen && <div className={errCls}>{errors.nts_ke_listen}</div>}
-            </div>
-            <div>
-              <span className={labelCls}>TLS Certificate Path</span>
-              <input type="text" value={config.nts_certificate} onChange={e => setConfig({ ...config, nts_certificate: e.target.value })} className={inputCls} placeholder="/etc/rtime/cert.pem" />
-              {errors.nts_certificate && <div className={errCls}>{errors.nts_certificate}</div>}
-            </div>
-            <div>
-              <span className={labelCls}>TLS Private Key Path</span>
-              <input type="text" value={config.nts_private_key} onChange={e => setConfig({ ...config, nts_private_key: e.target.value })} className={inputCls} placeholder="/etc/rtime/key.pem" />
-              {errors.nts_private_key && <div className={errCls}>{errors.nts_private_key}</div>}
-            </div>
-          </div>
-        )}
+        <div className={headCls}>Network Time Security (NTS)</div>
+        <p className="text-xs text-gray-400">
+          rTIME doesn&apos;t support NTS yet, so upstream sources are polled with standard (unauthenticated) NTPv4
+          and the firewall doesn&apos;t offer NTS to clients. This will become available when rTIME ships NTS.
+        </p>
       </div>
 
       {/* PTP (Precision Time Protocol) */}

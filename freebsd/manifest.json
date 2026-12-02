@@ -29,14 +29,14 @@
       "name": "rDNS",
       "repo": "ZerosAndOnesLLC/rDNS",
       "crate": "rdns-server",
-      "version": "1.17.22",
+      "version": "1.19.0",
       "binaries": ["rdns", "rdns-control"]
     },
     {
       "name": "rTIME",
       "repo": "ZerosAndOnesLLC/rTIME",
       "crate": "rtimed",
-      "version": "0.16.0",
+      "version": "0.17.0",
       "binaries": ["rtime"]
     }
   ],

@@ -173,7 +173,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .await?;
     if count.0 == 0 {
         for (addr, nts) in [
-            ("time.cloudflare.com", true),
+            // NTS isn't implemented in rtimed yet; seed honestly.
+            ("time.cloudflare.com", false),
             ("time.google.com", false),
             ("pool.ntp.org", false),
             ("time.apple.com", false),
@@ -662,9 +663,12 @@ pub async fn time_logs(
 async fn generate_rtime_config(pool: &SqlitePool) -> String {
     let c = load_config(pool).await;
 
-    let sources = sqlx::query_as::<_, (String, i32, i32, i32)>(
-        "SELECT address, nts, min_poll, max_poll FROM ntp_sources WHERE enabled = 1 ORDER BY address"
-    ).fetch_all(pool).await.unwrap_or_default();
+    let sources = sqlx::query_as::<_, (String, i32, i32)>(
+        "SELECT address, min_poll, max_poll FROM ntp_sources WHERE enabled = 1 ORDER BY address",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
 
     let mut toml = String::new();
 
@@ -697,19 +701,21 @@ async fn generate_rtime_config(pool: &SqlitePool) -> String {
     toml.push_str(&format!("rate_burst = {}\n\n", c.ntp_rate_burst));
 
     // [[ntp.sources]]
-    for (address, nts, min_poll, max_poll) in &sources {
+    for (address, min_poll, max_poll) in &sources {
         toml.push_str("[[ntp.sources]]\n");
         toml.push_str(&format!("address = \"{}\"\n", address));
-        if *nts != 0 {
-            toml.push_str("nts = true\n");
-        }
+        // A source's stored `nts` flag is deliberately not rendered: rtimed
+        // (through 0.17) has no NTS client, polls over plain NTPv4
+        // regardless, and logs an error on every start for `nts = true`.
         toml.push_str(&format!("min_poll = {}\n", min_poll));
         toml.push_str(&format!("max_poll = {}\n\n", max_poll));
     }
 
     // [ntp.nts]
     toml.push_str("[ntp.nts]\n");
-    toml.push_str(&format!("enabled = {}\n", c.nts_enabled));
+    // Always off: rtimed has no NTS server yet (enabling it only logs an
+    // error). The stored setting is kept for when it ships.
+    toml.push_str("enabled = false\n");
     toml.push_str(&format!("ke_listen = \"{}\"\n", c.nts_ke_listen));
     if !c.nts_certificate.is_empty() {
         toml.push_str(&format!("certificate = \"{}\"\n", c.nts_certificate));
@@ -743,4 +749,42 @@ async fn generate_rtime_config(pool: &SqlitePool) -> String {
     toml.push_str(&format!("listen = \"{}\"\n", c.management_listen));
 
     toml
+}
+
+#[cfg(test)]
+mod rtime_config_tests {
+    use super::*;
+
+    /// rtimed has no NTS (through 0.17) and logs an error on every start for
+    /// `nts = true` / `[ntp.nts] enabled = true`. The generator must not
+    /// emit either, even when a source or the server toggle has NTS stored.
+    #[tokio::test]
+    async fn generated_config_never_enables_nts() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query("UPDATE ntp_sources SET nts = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        save_key(&pool, "nts_enabled", "true").await;
+
+        let toml = generate_rtime_config(&pool).await;
+        assert!(!toml.contains("nts = true"), "{toml}");
+        let nts_section = toml.split("[ntp.nts]").nth(1).unwrap();
+        assert!(
+            nts_section.trim_start().starts_with("enabled = false"),
+            "{toml}"
+        );
+        // Sources still render (polled over plain NTPv4).
+        assert!(toml.contains("address = \"time.cloudflare.com\""));
+
+        // Fresh installs no longer claim Cloudflare is NTS.
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ntp_sources WHERE nts = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }
