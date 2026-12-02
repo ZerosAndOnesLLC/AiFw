@@ -86,7 +86,7 @@ impl Database {
         Ok(db)
     }
 
-    async fn migrate(&self) -> Result<()> {
+    pub(crate) async fn migrate(&self) -> Result<()> {
         // QUAL-C6: run versioned migrations first. New schema changes go
         // through aifw-core/migrations/NNNN_*.sql; the in-place
         // `CREATE TABLE IF NOT EXISTS` below stays for engines that
@@ -171,6 +171,21 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        // Rules can point at a schedule that no longer exists (older delete
+        // paths, pre-#742 restores). Such a reference already behaves as
+        // "unscheduled"; clear it so exports, rollback snapshots and HA
+        // pushes stay self-consistent.
+        let cleared = sqlx::query(
+            "UPDATE rules SET schedule_id = NULL WHERE schedule_id IS NOT NULL \
+             AND schedule_id NOT IN (SELECT id FROM schedules)",
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if cleared > 0 {
+            tracing::info!(rules = cleared, "cleared references to deleted schedules");
+        }
 
         // Audit log table
         let audit_log = crate::audit::AuditLog::new(self.pool.clone());

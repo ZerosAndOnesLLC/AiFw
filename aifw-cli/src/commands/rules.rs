@@ -45,7 +45,10 @@ pub enum RulesCmd {
         #[arg(long)]
         apply: bool,
     },
-    /// Set the evaluation order: rule ids, first evaluated first
+    /// Set the evaluation order of the listed rules (first evaluated first).
+    /// They swap the positions they already hold; unlisted rules stay put.
+    /// Priority numbers are kept unless rules share a priority, in which case
+    /// all rules are renumbered 0..n.
     Reorder {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,

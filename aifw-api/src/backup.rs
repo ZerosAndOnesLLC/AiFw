@@ -448,6 +448,8 @@ pub(crate) async fn capture_runtime_snapshot(state: &AppState) -> Result<String,
         schedules: Some(schedules),
         ..Default::default()
     };
+    let mut snapshot = snapshot;
+    snapshot.clear_dangling_schedule_refs();
     serde_json::to_string(&snapshot).map_err(|_| internal())
 }
 
@@ -874,6 +876,11 @@ pub(crate) async fn build_current_config(state: &AppState) -> Result<FirewallCon
         secrets: None,
     };
 
+    let mut config = config;
+    let cleared = config.clear_dangling_schedule_refs();
+    if !cleared.is_empty() {
+        tracing::info!(rules = ?cleared, "config build: dropped references to deleted schedules");
+    }
     Ok(config)
 }
 
@@ -2011,6 +2018,14 @@ pub(crate) async fn apply_firewall_config_mode(
         };
         let mut rc = rc.clone();
         rc.interface = iface_after;
+        if let Some(section) = &config.schedules
+            && let Some(sid) = rc.schedule_id.as_deref().map(str::trim)
+            && !section.iter().any(|s| s.id.trim() == sid)
+        {
+            tracing::warn!(rule_id = %rc.id, schedule_id = %sid,
+                "restore: rule references a schedule not in this config; restoring it unscheduled");
+            rc.schedule_id = None;
+        }
         if let Some(rule) = rule_from_config(&rc) {
             let rule_id = rule.id;
             aifw_core::Database::insert_rule_on(&mut *tx, &rule)

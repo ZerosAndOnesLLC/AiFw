@@ -406,14 +406,23 @@ async fn test_engine_dangling_schedule_does_not_block_edits_or_reorder() {
     ));
 }
 
-fn state(src: &str, dst: &str) -> aifw_pf::PfState {
+#[allow(clippy::too_many_arguments)]
+fn pf_state(
+    id: u64,
+    proto: &str,
+    src: &str,
+    sport: u16,
+    dst: &str,
+    dport: u16,
+    dir: Option<aifw_pf::StateDirection>,
+) -> aifw_pf::PfState {
     aifw_pf::PfState {
-        id: 0,
-        protocol: "tcp".into(),
+        id,
+        protocol: proto.into(),
         src_addr: src.parse().unwrap(),
-        src_port: 40000,
+        src_port: sport,
         dst_addr: dst.parse().unwrap(),
-        dst_port: 443,
+        dst_port: dport,
         state: "ESTABLISHED:ESTABLISHED".into(),
         packets_in: 0,
         packets_out: 0,
@@ -422,30 +431,53 @@ fn state(src: &str, dst: &str) -> aifw_pf::PfState {
         age_secs: 0,
         iface: None,
         rtable: None,
-        direction: None,
+        direction: dir,
     }
 }
 
+fn kids_rule() -> Rule {
+    // block in from 172.29.11.0/24 to any (the "Kids" schedule rule)
+    let mut r = make_test_rule();
+    r.protocol = Protocol::Any;
+    r.rule_match.src_addr = Address::parse("172.29.11.0/24").unwrap();
+    r.rule_match.dst_addr = Address::Any;
+    r.rule_match.dst_port = None;
+    r
+}
+
 #[tokio::test]
-async fn test_schedule_block_window_cuts_existing_connections() {
-    // The "Kids" case: a block rule for 172.29.11.0/24 enters its window.
-    // Connections the kids already had open must end, everyone else's stay.
+async fn test_schedule_block_window_cuts_only_matching_states() {
+    use aifw_pf::StateDirection::{In, Out};
     let db = Database::new_in_memory().await.unwrap();
     let mock = Arc::new(aifw_pf::PfMock::new());
     let pf: Arc<dyn PfBackend> = mock.clone();
     let engine = RuleEngine::new(db.pool().clone(), pf);
     mock.inject_states(vec![
-        state("172.29.11.20", "142.250.1.1"),
-        state("172.29.11.21", "17.0.0.1"),
-        state("172.29.69.10", "142.250.1.1"),
+        pf_state(
+            1,
+            "tcp",
+            "172.29.11.20",
+            40000,
+            "142.250.1.1",
+            443,
+            Some(In),
+        ),
+        pf_state(2, "udp", "172.29.11.21", 5000, "17.0.0.1", 3478, None),
+        pf_state(
+            3,
+            "tcp",
+            "172.29.69.10",
+            40001,
+            "142.250.1.1",
+            443,
+            Some(In),
+        ),
+        // same kid, outbound-direction state: an `in` rule doesn't match it
+        pf_state(4, "tcp", "172.29.11.20", 40002, "10.0.0.9", 80, Some(Out)),
     ])
     .await;
 
-    let mut rule = make_test_rule();
-    rule.action = aifw_common::Action::Block;
-    rule.rule_match.src_addr = aifw_common::Address::parse("172.29.11.0/24").unwrap();
-    rule.rule_match.dst_addr = aifw_common::Address::Any;
-
+    let rule = kids_rule();
     // Leaving the window doesn't cut anything for a block rule.
     assert_eq!(
         engine.cut_connections_for_schedule_flip(&rule, false).await,
@@ -455,49 +487,166 @@ async fn test_schedule_block_window_cuts_existing_connections() {
         engine.cut_connections_for_schedule_flip(&rule, true).await,
         2
     );
-    let left = mock.get_states().await.unwrap();
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].src_addr.to_string(), "172.29.69.10");
+    let mut left: Vec<u64> = mock
+        .get_states()
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, vec![3, 4]);
+}
+
+#[tokio::test]
+async fn test_schedule_flip_respects_protocol_and_ports() {
+    // A scheduled `block in proto tcp from LAN to any port 80` must not cut
+    // the LAN's SSH / DNS / web-UI sessions (review: lockout risk).
+    let db = Database::new_in_memory().await.unwrap();
+    let mock = Arc::new(aifw_pf::PfMock::new());
+    let pf: Arc<dyn PfBackend> = mock.clone();
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    mock.inject_states(vec![
+        pf_state(1, "tcp", "172.29.11.20", 40000, "93.184.216.34", 80, None),
+        pf_state(2, "tcp", "172.29.11.20", 40001, "172.29.69.1", 22, None),
+        pf_state(3, "udp", "172.29.11.20", 40002, "172.29.69.1", 53, None),
+        pf_state(4, "tcp", "172.29.11.20", 40003, "172.29.69.1", 8080, None),
+    ])
+    .await;
+    let mut rule = kids_rule();
+    rule.protocol = Protocol::Tcp;
+    rule.rule_match.dst_port = Some(PortRange { start: 80, end: 80 });
+    assert_eq!(
+        engine.cut_connections_for_schedule_flip(&rule, true).await,
+        1
+    );
+    assert_eq!(mock.get_states().await.unwrap().len(), 3);
 }
 
 #[test]
-fn test_schedule_flip_kill_pairs_rules() {
-    use crate::engine::schedule_flip_kill_pairs;
-    use aifw_common::{Action, Address};
-    let mut r = make_test_rule();
-    r.rule_match.src_addr = Address::parse("10.0.0.0/8").unwrap();
-    r.rule_match.dst_addr = Address::Any;
+fn test_schedule_flip_cut_rules() {
+    use crate::engine::{schedule_flip_cuts, schedule_flip_scope};
+    let mut r = kids_rule();
 
-    // Pass rule: cut when its window closes, not when it opens.
+    // Pass rule: cut when its window closes; block rules when it opens.
     r.action = Action::Pass;
-    assert!(schedule_flip_kill_pairs(&r, true).is_none());
-    assert_eq!(
-        schedule_flip_kill_pairs(&r, false).unwrap(),
-        vec![("10.0.0.0/8".to_string(), "0.0.0.0/0".to_string())],
-        "v4 source pairs only with v4 any"
-    );
-
-    // Block variants: cut when the window opens.
+    assert!(!schedule_flip_cuts(&r, true));
+    assert!(schedule_flip_cuts(&r, false));
     for a in [Action::Block, Action::BlockDrop, Action::BlockReturn] {
         r.action = a;
-        assert!(schedule_flip_kill_pairs(&r, true).is_some());
-        assert!(schedule_flip_kill_pairs(&r, false).is_none());
+        assert!(schedule_flip_cuts(&r, true));
+        assert!(!schedule_flip_cuts(&r, false));
     }
 
-    // any -> any would drop every connection on the box: refuse.
-    r.rule_match.src_addr = Address::Any;
-    assert!(schedule_flip_kill_pairs(&r, true).is_none());
+    assert!(schedule_flip_scope(&r).is_ok());
+    // Inverted addresses: `! 10/8` would otherwise cut the traffic it spares.
+    let mut inv = r.clone();
+    inv.src_invert = true;
+    assert!(schedule_flip_scope(&inv).is_err());
+    // any -> any, including explicit /0, would flush every state.
+    let mut all = r.clone();
+    all.rule_match.src_addr = Address::Any;
+    assert!(schedule_flip_scope(&all).is_err());
+    all.rule_match.src_addr = Address::parse("0.0.0.0/0").unwrap();
+    assert!(schedule_flip_scope(&all).is_err());
+    all.rule_match.dst_addr = Address::parse("::/0").unwrap();
+    assert!(schedule_flip_scope(&all).is_err());
+    // Tables can't be matched here.
+    let mut tbl = r.clone();
+    tbl.rule_match.src_addr = Address::Table("kids".into());
+    assert!(schedule_flip_scope(&tbl).is_err());
+}
 
-    // any -> host covers both families' "any" on the matching side.
-    r.rule_match.dst_addr = Address::parse("2001:db8::1").unwrap();
+#[tokio::test]
+async fn test_schedule_flip_skips_unsafe_rules_without_killing() {
+    let db = Database::new_in_memory().await.unwrap();
+    let mock = Arc::new(aifw_pf::PfMock::new());
+    let pf: Arc<dyn PfBackend> = mock.clone();
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    mock.inject_states(vec![
+        pf_state(1, "tcp", "10.0.0.5", 1, "1.1.1.1", 443, None),
+        pf_state(2, "tcp", "8.8.8.8", 1, "1.1.1.1", 443, None),
+    ])
+    .await;
+    let mut inv = kids_rule();
+    inv.rule_match.src_addr = Address::parse("10.0.0.0/8").unwrap();
+    inv.src_invert = true;
     assert_eq!(
-        schedule_flip_kill_pairs(&r, true).unwrap(),
-        vec![("::/0".to_string(), "2001:db8::1".to_string())]
+        engine.cut_connections_for_schedule_flip(&inv, true).await,
+        0
     );
+    let mut all = kids_rule();
+    all.rule_match.src_addr = Address::parse("0.0.0.0/0").unwrap();
+    assert_eq!(
+        engine.cut_connections_for_schedule_flip(&all, true).await,
+        0
+    );
+    assert_eq!(mock.get_states().await.unwrap().len(), 2);
+}
 
-    // Tables can't be expressed to pfctl -k.
-    r.rule_match.src_addr = Address::Table("kids".into());
-    assert!(schedule_flip_kill_pairs(&r, true).is_none());
+#[tokio::test]
+async fn test_schedule_window_state_persists() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    engine
+        .save_schedule_window_state(&[(a, true), (b, false)])
+        .await
+        .unwrap();
+    let got = engine.load_schedule_window_state().await.unwrap();
+    assert_eq!(got.get(&a), Some(&true));
+    assert_eq!(got.get(&b), Some(&false));
+    // Replaced wholesale, not merged.
+    engine
+        .save_schedule_window_state(&[(b, true)])
+        .await
+        .unwrap();
+    let got = engine.load_schedule_window_state().await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got.get(&b), Some(&true));
+}
+
+#[tokio::test]
+async fn test_reorder_keeps_priority_numbers_when_unambiguous() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let mut ids = Vec::new();
+    for (p, label) in [(10, "a"), (20, "b"), (30, "c")] {
+        let mut r = make_test_rule();
+        r.priority = p;
+        r.label = Some(label.into());
+        ids.push(engine.add(r).await.unwrap().id);
+    }
+    engine.reorder(&[ids[2], ids[0]]).await.unwrap();
+    let got: Vec<(String, i32)> = engine
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.label.unwrap(), r.priority))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("c".into(), 10), ("b".into(), 20), ("a".into(), 30)],
+        "gapped priorities are kept, just swapped"
+    );
+}
+
+#[tokio::test]
+async fn test_dangling_schedule_refs_cleared_on_startup() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let engine = RuleEngine::new(db.pool().clone(), pf);
+    let r = engine.add(make_test_rule()).await.unwrap();
+    sqlx::query("UPDATE rules SET schedule_id = 'gone' WHERE id = ?1")
+        .bind(r.id.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.migrate().await.unwrap(); // what every start runs
+    assert_eq!(engine.get(r.id).await.unwrap().schedule_id, None);
 }
 
 #[tokio::test]

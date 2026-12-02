@@ -147,4 +147,25 @@ mod tests {
         assert_eq!(killed, 1);
         assert_eq!(mock.get_states().await.unwrap().len(), 1);
     }
+
+    #[test]
+    fn parse_states_vv_reads_state_ids() {
+        let out = "all tcp 172.29.69.1:8080 <- 172.29.69.10:51515       ESTABLISHED:ESTABLISHED
+   [1234 + 65535] wscale 7  [5678 + 65535] wscale 7
+   age 00:01:02, expires in 23:59:58, 10:12 pkts, 1000:2000 bytes, rule 3
+   id: 4823e84500000003 creatorid: 2c0bf8b1
+vtnet0 tcp 203.0.113.5:61212 (172.29.11.20:51515) -> 1.1.1.1:443       ESTABLISHED:ESTABLISHED
+   age 00:00:05, expires in 24:00:00, 3:4 pkts, 300:400 bytes, rule 7
+   id: 00000000000000ff creatorid: 2c0bf8b1
+";
+        let states = crate::ioctl::parse_states_vv(out);
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].id, 0x4823e84500000003);
+        assert_eq!(states[0].src_addr.to_string(), "172.29.69.10");
+        assert_eq!(states[0].dst_port, 8080);
+        assert_eq!(states[0].age_secs, 62);
+        assert_eq!(states[1].id, 0xff);
+        assert_eq!(states[1].iface.as_deref(), Some("vtnet0"));
+        assert_eq!(states[1].dst_addr.to_string(), "1.1.1.1");
+    }
 }

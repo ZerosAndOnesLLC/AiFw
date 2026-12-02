@@ -50,8 +50,15 @@ export default function RulesPage() {
   };
 
   const handleClone = (rule: Rule) => {
-    handleEdit(rule);
+    const form = ruleToForm(rule);
+    // A copy can't point at a deleted schedule (the API refuses new
+    // references to missing schedules); drop it so the clone saves.
+    if (form.schedule_id && !schedules.some((s) => s.id === form.schedule_id)) {
+      form.schedule_id = "";
+    }
+    setForm(form);
     setEditingId(null); // null = create new (not editing existing)
+    setShowModal(true);
   };
 
   /* ── Cancel form ───────────────────────────────────────────────── */

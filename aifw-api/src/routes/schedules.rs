@@ -20,16 +20,20 @@ pub struct Schedule {
     pub active_now: bool,
 }
 
-/// Whether a stored schedule is inside its window at `now` (firewall local
-/// time) — the same evaluation the rule engine uses.
-fn active_at(time_ranges: &str, days: &str, enabled: bool, now: chrono::NaiveDateTime) -> bool {
-    enabled
-        && schedule::ScheduleSpec::parse(time_ranges, days, enabled)
-            .is_some_and(|s| s.is_active_at(now))
+/// The firewall's wall clock: the system timezone (TZ / /etc/localtime),
+/// the same clock the rule engine evaluates schedules against.
+fn firewall_now() -> jiff::ZonedDateTime {
+    jiff::ZonedDateTime::now()
 }
 
-fn firewall_now() -> chrono::NaiveDateTime {
-    chrono::Local::now().naive_local()
+/// Whether a stored schedule is inside its window at `now` — the same
+/// evaluation the rule engine uses.
+fn active_at(time_ranges: &str, days: &str, enabled: bool, now: &jiff::ZonedDateTime) -> bool {
+    let weekday = now.weekday().to_monday_zero_offset() as u8;
+    let minute = (now.hour() as u16) * 60 + now.minute() as u16;
+    enabled
+        && schedule::ScheduleSpec::parse(time_ranges, days, enabled)
+            .is_some_and(|s| s.is_active_on(weekday, minute))
 }
 
 /// `GET /api/v1/schedules/clock` — the clock schedules are evaluated
@@ -37,10 +41,11 @@ fn firewall_now() -> chrono::NaiveDateTime {
 /// viewer's local time.
 #[derive(Debug, Serialize)]
 pub struct ScheduleClock {
-    /// Configured timezone name (Settings → General), e.g. "UTC"
+    /// The timezone the firewall's clock is running in, e.g. "UTC" or
+    /// "America/New_York" (falls back to Settings → General when the
+    /// system zone has no IANA name)
     pub timezone: String,
-    /// Offset the firewall's clock is actually running at, in minutes east
-    /// of UTC (authoritative: this is what schedule evaluation uses)
+    /// Offset the firewall's clock is running at, in minutes east of UTC
     pub utc_offset_minutes: i32,
     /// Firewall local time now, RFC 3339 with offset
     pub now: String,
@@ -49,17 +54,21 @@ pub struct ScheduleClock {
 }
 
 pub async fn schedule_clock(State(state): State<AppState>) -> Json<ApiResponse<ScheduleClock>> {
-    use chrono::Datelike;
-    let now = chrono::Local::now();
-    let timezone = crate::system::get_kv(&state.pool, "timezone")
-        .await
-        .unwrap_or_else(|| "UTC".to_string());
-    let weekday = schedule::DAYS_OF_WEEK[now.weekday().num_days_from_monday() as usize];
+    let now = firewall_now();
+    // Name and offset both come from the clock schedules actually use, so
+    // the banner can't show one zone's name with another's offset.
+    let timezone = match now.time_zone().iana_name() {
+        Some(name) => name.to_string(),
+        None => crate::system::get_kv(&state.pool, "timezone")
+            .await
+            .unwrap_or_else(|| "UTC".to_string()),
+    };
+    let weekday = schedule::DAYS_OF_WEEK[now.weekday().to_monday_zero_offset() as usize];
     Json(ApiResponse {
         data: ScheduleClock {
             timezone,
-            utc_offset_minutes: now.offset().local_minus_utc() / 60,
-            now: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            utc_offset_minutes: now.offset().seconds() / 60,
+            now: now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
             weekday: weekday.to_string(),
         },
     })
@@ -195,7 +204,7 @@ pub async fn list_schedules(
     let schedules: Vec<Schedule> = rows
         .into_iter()
         .map(|(id, name, desc, tr, dow, en, ca)| Schedule {
-            active_now: active_at(&tr, &dow, en, now),
+            active_now: active_at(&tr, &dow, en, &now),
             id,
             name,
             description: desc,
@@ -217,7 +226,7 @@ pub async fn create_schedule(
         &input.time_ranges,
         &input.days_of_week,
         input.enabled,
-        firewall_now(),
+        &firewall_now(),
     );
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_rfc3339()?;
@@ -259,7 +268,7 @@ pub async fn update_schedule(
         &input.time_ranges,
         &input.days_of_week,
         input.enabled,
-        firewall_now(),
+        &firewall_now(),
     );
     let created_at: Option<String> = sqlx::query_scalar(
         "UPDATE schedules SET name=?2, description=?3, time_ranges=?4, days_of_week=?5, enabled=?6 WHERE id=?1 RETURNING created_at",

@@ -227,7 +227,7 @@ async fn test_restore_normalizes_legacy_schedule_days() {
 }
 
 #[tokio::test]
-async fn test_prevalidation_rejects_rule_with_missing_schedule() {
+async fn test_restore_clears_dangling_schedule_refs() {
     let state = crate::create_app_state_in_memory(plain_auth_settings())
         .await
         .unwrap();
@@ -258,17 +258,37 @@ async fn test_prevalidation_rejects_rule_with_missing_schedule() {
         schedule_id: Some("s-missing".into()),
         gateway: None,
     });
-    assert!(
-        config.validate().unwrap_err().contains("s-missing"),
-        "dangling schedule reference must be named"
-    );
+    // A dangling reference is not an error (5.118.1 exports could carry
+    // one): the rule restores unscheduled, exactly how it ran before.
+    config
+        .validate()
+        .expect("dangling schedule ref is tolerated");
     crate::backup::apply_firewall_config(&state, &config, &Default::default())
         .await
-        .expect_err("dangling schedule reference must be refused");
-    assert_eq!(
-        schedule_rows(&state).await.len(),
-        1,
-        "rejected restore must not touch schedules"
+        .expect("restore succeeds");
+    let rule = state
+        .rule_engine
+        .get(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rule.schedule_id, None);
+    assert!(schedule_rows(&state).await.is_empty(), "section was empty");
+
+    // Duplicate ids are compared trimmed, the way restore stores them.
+    config.rules.clear();
+    let sc = |id: &str, name: &str| aifw_core::config::ScheduleConfig {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        time_ranges: "08:00-17:00".into(),
+        days_of_week: "mon".into(),
+        enabled: true,
+        created_at: None,
+    };
+    config.schedules = Some(vec![sc("a", "one"), sc(" a", "two")]);
+    assert!(
+        config.validate().is_err(),
+        "'a' and ' a' collide on restore"
     );
 
     // Malformed schedule entries are refused too.
@@ -291,13 +311,43 @@ async fn test_commit_confirm_snapshot_includes_schedules() {
         .await
         .unwrap();
     insert_schedule(&state, "s-snap", "snap", "sun").await;
+    // A rule left pointing at a deleted schedule must not make the snapshot
+    // (or an export / HA push) self-inconsistent.
+    let r = state
+        .rule_engine
+        .add(aifw_common::Rule::new(
+            aifw_common::Action::Pass,
+            aifw_common::Direction::In,
+            aifw_common::Protocol::Tcp,
+            aifw_common::RuleMatch {
+                src_addr: aifw_common::Address::Any,
+                src_port: None,
+                dst_addr: aifw_common::Address::Any,
+                dst_port: None,
+            },
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE rules SET schedule_id = 'deleted' WHERE id = ?1")
+        .bind(r.id.to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let export = crate::backup::build_current_config(&state).await.unwrap();
+    export.validate().expect("export validates");
+    assert!(export.rules.iter().all(|rc| rc.schedule_id.is_none()));
     let json = crate::backup::capture_runtime_snapshot(&state)
         .await
         .unwrap();
     let snap: aifw_core::config::FirewallConfig = serde_json::from_str(&json).unwrap();
-    let section = snap.schedules.expect("rollback snapshot carries schedules");
+    snap.validate().expect("rollback snapshot validates");
+    let section = snap
+        .schedules
+        .clone()
+        .expect("rollback snapshot carries schedules");
     assert_eq!(section.len(), 1);
     assert_eq!(section[0].id, "s-snap");
+    assert!(snap.rules.iter().all(|rc| rc.schedule_id.is_none()));
 }
 
 #[tokio::test]

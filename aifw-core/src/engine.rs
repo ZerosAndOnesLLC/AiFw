@@ -84,11 +84,13 @@ impl RuleEngine {
     /// Fails on validation or DB errors.
     pub async fn add(&self, mut rule: Rule) -> Result<Rule> {
         validate_rule(&rule)?;
-        self.check_schedule_ref(&mut rule, None).await?;
-        let pf_syntax = rule.to_pf_rule(&self.anchor);
         // PERF-H6 (#350): mutation + audit row commit together — one fsync
-        // instead of two per rule change.
+        // instead of two per rule change. The schedule check runs in the
+        // same transaction so a concurrent schedule delete can't slip
+        // between check and insert.
         let mut tx = self.db.pool().begin().await?;
+        Self::check_schedule_ref(&mut tx, &mut rule, None).await?;
+        let pf_syntax = rule.to_pf_rule(&self.anchor);
         Database::insert_rule_on(&mut *tx, &rule).await?;
         AuditLog::log_on(
             &mut *tx,
@@ -121,14 +123,13 @@ impl RuleEngine {
     /// untouched until [`Self::apply_rules`].
     pub async fn update(&self, mut rule: Rule) -> Result<()> {
         validate_rule(&rule)?;
+        let mut tx = self.db.pool().begin().await?;
         let stored: Option<Option<String>> =
             sqlx::query_scalar("SELECT schedule_id FROM rules WHERE id = ?1")
                 .bind(rule.id.to_string())
-                .fetch_optional(self.db.pool())
+                .fetch_optional(&mut *tx)
                 .await?;
-        self.check_schedule_ref(&mut rule, stored.flatten().as_deref())
-            .await?;
-        let mut tx = self.db.pool().begin().await?;
+        Self::check_schedule_ref(&mut tx, &mut rule, stored.flatten().as_deref()).await?;
         Database::update_rule_on(&mut *tx, &rule).await?;
         AuditLog::log_on(
             &mut *tx,
@@ -162,11 +163,13 @@ impl RuleEngine {
     }
 
     /// Reorder rules (pf evaluation order). The listed rules take the
-    /// priority slots they already occupy, in the order given; every rule is
-    /// then renumbered `0..n` so ties (several rules at the default priority)
-    /// can't swallow the move. A partial list — one filtered UI section, or
-    /// `aifw rules reorder b a` — therefore reorders just those rules and
-    /// leaves the rest where they are. One transaction, one audit row.
+    /// priority slots they already occupy, in the order given, so a partial
+    /// list — one filtered UI section, or `aifw rules reorder b a` — reorders
+    /// just those rules and leaves the rest where they are. Priority values
+    /// are kept (the listed rules swap them) when that yields an unambiguous
+    /// order; only when ties would make the order depend on creation time
+    /// (e.g. several rules at the default priority) is every rule renumbered
+    /// `0..n`. One transaction, one audit row.
     pub async fn reorder(&self, ids: &[Uuid]) -> Result<()> {
         if ids.is_empty() {
             return Err(AifwError::Validation("no rule ids given".to_string()));
@@ -177,10 +180,11 @@ impl RuleEngine {
         }
 
         let mut tx = self.db.pool().begin().await?;
-        let mut order: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM rules ORDER BY priority ASC, created_at ASC")
+        let current: Vec<(String, i64)> =
+            sqlx::query_as("SELECT id, priority FROM rules ORDER BY priority ASC, created_at ASC")
                 .fetch_all(&mut *tx)
                 .await?;
+        let mut order: Vec<String> = current.iter().map(|(id, _)| id.clone()).collect();
         let wanted: Vec<String> = ids.iter().map(Uuid::to_string).collect();
         let mut slots = Vec::with_capacity(wanted.len());
         for id in &wanted {
@@ -195,12 +199,22 @@ impl RuleEngine {
             order[slot] = id;
         }
 
+        // Slot i keeps its current priority value; the rule now in slot i
+        // takes it. Valid only if priorities strictly increase along the new
+        // order — otherwise ties would let created_at decide.
+        let kept: Vec<i64> = current.iter().map(|(_, p)| *p).collect();
+        let unambiguous = kept.windows(2).all(|w| w[0] < w[1]);
+        let target: Vec<i64> = if unambiguous {
+            kept
+        } else {
+            (0..order.len() as i64).collect()
+        };
         let now = chrono::Utc::now().to_rfc3339();
-        for (priority, id) in order.iter().enumerate() {
+        for (id, priority) in order.iter().zip(target) {
             sqlx::query(
                 "UPDATE rules SET priority = ?1, updated_at = ?2 WHERE id = ?3 AND priority <> ?1",
             )
-            .bind(priority as i64)
+            .bind(priority)
             .bind(&now)
             .bind(id)
             .execute(&mut *tx)
@@ -245,25 +259,77 @@ impl RuleEngine {
     /// Cut connections that outlive a schedule flip. pf matches packets
     /// against existing states before rules, so without this a block window
     /// opening leaves every already-open connection running (and a pass
-    /// window closing leaves its connections up). Kills the states between
-    /// the rule's source and destination when a block rule becomes active or
-    /// a pass rule becomes inactive. Best-effort: failures are logged, the
+    /// window closing leaves its connections up). When a block rule becomes
+    /// active or a pass rule inactive, the states the rule *itself* matches
+    /// (protocol, addresses, ports, family, direction, interface) are killed
+    /// one by one by pf state id — never every state between two hosts.
+    /// Rules that can't be matched precisely are skipped (see
+    /// [`schedule_flip_scope`]). Best-effort: failures are logged, the
     /// ruleset itself is already correct. Returns states killed.
     pub async fn cut_connections_for_schedule_flip(&self, rule: &Rule, now_active: bool) -> u64 {
-        let Some(pairs) = schedule_flip_kill_pairs(rule, now_active) else {
+        if !schedule_flip_cuts(rule, now_active) {
             return 0;
+        }
+        if let Err(why) = schedule_flip_scope(rule) {
+            tracing::warn!(rule_id = %rule.id, reason = why,
+                "schedule flip: existing connections not cut");
+            return 0;
+        }
+        let states = match self.pf.get_states().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(rule_id = %rule.id, error = %e,
+                    "schedule flip: listing pf states failed; existing connections not cut");
+                return 0;
+            }
         };
         let mut killed = 0;
-        for (src, dst) in pairs {
-            match self.pf.kill_states_matching(&src, &dst).await {
+        for st in states.iter().filter(|st| state_matches_rule(rule, st)) {
+            if st.id == 0 {
+                continue; // no id parsed; can't kill precisely
+            }
+            match self.pf.kill_state_by_id(st.id).await {
                 Ok(n) => killed += n,
-                Err(e) => tracing::warn!(rule_id = %rule.id, %src, %dst, error = %e,
-                    "schedule flip: killing states failed"),
+                Err(e) => tracing::warn!(rule_id = %rule.id, state_id = st.id, error = %e,
+                    "schedule flip: killing state failed"),
             }
         }
         tracing::info!(rule_id = %rule.id, now_active, killed,
             "schedule flip: cut existing connections");
         killed
+    }
+
+    /// Persisted window states from the last time the schedule watcher
+    /// acted (rule id -> in window). Lets a restarted daemon treat windows
+    /// that flipped while it was down as flips.
+    pub async fn load_schedule_window_state(
+        &self,
+    ) -> Result<std::collections::HashMap<Uuid, bool>> {
+        let rows: Vec<(String, bool)> =
+            sqlx::query_as("SELECT rule_id, active FROM schedule_window_state")
+                .fetch_all(self.db.pool())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, active)| Uuid::parse_str(&id).ok().map(|u| (u, active)))
+            .collect())
+    }
+
+    /// Replace the persisted window states with `snapshot`.
+    pub async fn save_schedule_window_state(&self, snapshot: &[(Uuid, bool)]) -> Result<()> {
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query("DELETE FROM schedule_window_state")
+            .execute(&mut *tx)
+            .await?;
+        for (id, active) in snapshot {
+            sqlx::query("INSERT INTO schedule_window_state (rule_id, active) VALUES (?1, ?2)")
+                .bind(id.to_string())
+                .bind(*active)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Normalize and verify a rule's schedule reference: blank means "no
@@ -275,7 +341,11 @@ impl RuleEngine {
     /// is always allowed, so a rule left dangling by an older build (or a
     /// pre-schedules backup) can still be edited and reordered — the engine
     /// then treats it as unscheduled, exactly as before.
-    async fn check_schedule_ref(&self, rule: &mut Rule, unchanged: Option<&str>) -> Result<()> {
+    async fn check_schedule_ref(
+        conn: &mut sqlx::SqliteConnection,
+        rule: &mut Rule,
+        unchanged: Option<&str>,
+    ) -> Result<()> {
         rule.schedule_id = rule
             .schedule_id
             .take()
@@ -289,7 +359,7 @@ impl RuleEngine {
         }
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM schedules WHERE id = ?1")
             .bind(id)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *conn)
             .await?;
         if exists.is_none() {
             return Err(AifwError::Validation(format!(
@@ -448,46 +518,110 @@ impl RuleEngine {
     }
 }
 
-/// The `pfctl -k src -k dst` pairs that end the connections a schedule flip
-/// should stop: a block rule entering its window, or a pass rule leaving it.
-/// `None` when there is nothing to cut, or when cutting would be unsafe or
-/// imprecise:
-/// - source and destination both `any` (would flush the whole state table,
-///   management sessions included);
-/// - a table/alias address (pfctl -k takes hosts or CIDRs, not tables).
-pub fn schedule_flip_kill_pairs(rule: &Rule, now_active: bool) -> Option<Vec<(String, String)>> {
-    use aifw_common::{Action, Address};
-    let cuts = match rule.action {
+/// Whether a schedule flip should end existing connections: a block rule
+/// entering its window, or a pass rule leaving it.
+pub fn schedule_flip_cuts(rule: &Rule, now_active: bool) -> bool {
+    use aifw_common::Action;
+    match rule.action {
         Action::Pass => !now_active,
         Action::Block | Action::BlockDrop | Action::BlockReturn => now_active,
-    };
-    if !cuts {
-        return None;
     }
-    let specs = |a: &Address| -> Option<Vec<String>> {
-        match a {
-            Address::Any => Some(vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
-            Address::Single(ip) => Some(vec![ip.to_string()]),
-            Address::Network(ip, p) => Some(vec![format!("{ip}/{p}")]),
-            Address::Table(_) => None,
-        }
-    };
+}
+
+/// Whether a rule's match can be applied to pf states precisely enough to
+/// cut connections safely. Refused (with the reason):
+/// - an inverted (`!`) source or destination — the complement is huge and
+///   getting it wrong would cut exactly the traffic the rule spares;
+/// - table/alias addresses — their members aren't known here;
+/// - source and destination both "any" (including `0.0.0.0/0` / `::/0`) —
+///   that is the whole state table, management sessions included.
+pub fn schedule_flip_scope(rule: &Rule) -> std::result::Result<(), &'static str> {
+    use aifw_common::Address;
+    if rule.src_invert || rule.dst_invert {
+        return Err("rule uses an inverted (!) address");
+    }
     let (src, dst) = (&rule.rule_match.src_addr, &rule.rule_match.dst_addr);
-    if matches!(src, Address::Any) && matches!(dst, Address::Any) {
-        tracing::warn!(rule_id = %rule.id,
-            "schedule flip: rule matches any→any; not killing states (would drop every connection)");
-        return None;
+    if matches!(src, Address::Table(_)) || matches!(dst, Address::Table(_)) {
+        return Err("rule uses a table/alias address");
     }
-    let (Some(srcs), Some(dsts)) = (specs(src), specs(dst)) else {
-        tracing::warn!(rule_id = %rule.id,
-            "schedule flip: rule uses a table address; existing connections are not cut");
-        return None;
+    if is_any(src) && is_any(dst) {
+        return Err("rule matches any source to any destination");
+    }
+    Ok(())
+}
+
+/// `any`, or a network with prefix 0 (`0.0.0.0/0`, `::/0`).
+fn is_any(a: &aifw_common::Address) -> bool {
+    matches!(
+        a,
+        aifw_common::Address::Any | aifw_common::Address::Network(_, 0)
+    )
+}
+
+fn addr_covers(a: &aifw_common::Address, ip: std::net::IpAddr) -> bool {
+    use aifw_common::Address;
+    use std::net::IpAddr;
+    match a {
+        Address::Any => true,
+        Address::Table(_) => false,
+        Address::Single(x) => *x == ip,
+        Address::Network(base, prefix) => match (base, ip) {
+            (IpAddr::V4(b), IpAddr::V4(i)) => {
+                let bits = u32::from(*prefix).min(32);
+                let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+                u32::from(*b) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(b), IpAddr::V6(i)) => {
+                let bits = u32::from(*prefix).min(128);
+                let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+                u128::from(*b) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        },
+    }
+}
+
+fn port_covers(range: Option<&aifw_common::PortRange>, port: u16) -> bool {
+    range.is_none_or(|r| (r.start..=r.end).contains(&port))
+}
+
+/// Whether a pf state is traffic `rule` matches. Interface and direction
+/// are only compared when pf recorded them (floating states have neither).
+pub fn state_matches_rule(rule: &Rule, st: &aifw_pf::PfState) -> bool {
+    use aifw_common::{Direction, IpVersion, Protocol};
+    let proto = st.protocol.to_ascii_lowercase();
+    let proto_ok = match rule.protocol {
+        Protocol::Any => true,
+        Protocol::Tcp => proto == "tcp",
+        Protocol::Udp => proto == "udp",
+        Protocol::TcpUdp => proto == "tcp" || proto == "udp",
+        Protocol::Icmp => proto == "icmp",
+        Protocol::Icmp6 => proto == "icmp6" || proto == "ipv6-icmp",
+        Protocol::Esp => proto == "esp",
+        Protocol::Ah => proto == "ah",
+        Protocol::Gre => proto == "gre",
     };
-    let v6 = |s: &str| s.contains(':');
-    let pairs: Vec<(String, String)> = srcs
-        .iter()
-        .flat_map(|s| dsts.iter().map(move |d| (s.clone(), d.clone())))
-        .filter(|(s, d)| v6(s) == v6(d))
-        .collect();
-    (!pairs.is_empty()).then_some(pairs)
+    let family_ok = match rule.ip_version {
+        IpVersion::Both => true,
+        IpVersion::Inet => st.src_addr.is_ipv4(),
+        IpVersion::Inet6 => st.src_addr.is_ipv6(),
+    };
+    let dir_ok = match (rule.direction, st.direction) {
+        (Direction::Any, _) | (_, None) => true,
+        (Direction::In, Some(d)) => d == aifw_pf::StateDirection::In,
+        (Direction::Out, Some(d)) => d == aifw_pf::StateDirection::Out,
+    };
+    let iface_ok = match (&rule.interface, &st.iface) {
+        (Some(want), Some(got)) => want.0 == *got,
+        _ => true,
+    };
+    let m = &rule.rule_match;
+    proto_ok
+        && family_ok
+        && dir_ok
+        && iface_ok
+        && addr_covers(&m.src_addr, st.src_addr)
+        && addr_covers(&m.dst_addr, st.dst_addr)
+        && port_covers(m.src_port.as_ref(), st.src_port)
+        && port_covers(m.dst_port.as_ref(), st.dst_port)
 }

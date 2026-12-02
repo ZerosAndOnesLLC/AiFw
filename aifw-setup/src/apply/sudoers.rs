@@ -255,6 +255,7 @@ mod sudoers_tests {
             ("flush_table", "/sbin/pfctl -t * -T flush"),
             ("get_table_entries", "/sbin/pfctl -t * -T show"),
             ("kill_states (pair)", "/sbin/pfctl -k * -k *"),
+            ("kill_state_by_id (schedule flips)", "/sbin/pfctl -k * -k *"),
             (
                 "kill_states_on_iface",
                 "/sbin/pfctl -k 0.0.0.0/0 -k 0.0.0.0/0 -i *",
