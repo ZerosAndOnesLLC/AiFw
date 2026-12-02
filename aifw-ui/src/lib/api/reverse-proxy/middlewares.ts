@@ -46,11 +46,14 @@ export const MIDDLEWARE_CATEGORIES: Record<string, { label: string; types: strin
     types: ["stripPrefix", "stripPrefixRegex", "addPrefix", "replacePath", "replacePathRegex"],
   },
   reliability: { label: "Reliability", types: ["retry", "circuitBreaker"] },
-  buffering: { label: "Buffering", types: ["buffering"] },
   composition: { label: "Composition", types: ["chain"] },
   protocol: { label: "Protocol", types: ["grpcWeb"] },
   errorHandling: { label: "Error Handling", types: ["errors"] },
 };
+
+/// Types TrafficCop 2.0 loads (with a startup warning) but does not apply —
+/// requests pass through unchanged. Labelled in the type picker.
+export const PASSTHROUGH_MIDDLEWARES = new Set(["compress", "retry", "circuitBreaker", "errors", "grpcWeb"]);
 
 export const CATEGORY_COLORS: Record<string, string> = {
   rateLimiting: "bg-yellow-500/20 text-yellow-400 border-yellow-500/30",

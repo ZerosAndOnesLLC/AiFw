@@ -17,8 +17,8 @@ use crate::AppState;
 use crate::perm_check;
 use crate::{
     acme, ai_analysis, aliases, backup, backup_s3, ca, cluster, dhcp, dns_blocklists, dns_resolver,
-    ids, iface, log_rotation, multiwan, opnsense, plugins, reverse_proxy, routes, syslog, system,
-    time_service, updates,
+    ids, iface, log_rotation, multiwan, opnsense, plugins, reverse_proxy, reverse_proxy_v2, routes,
+    syslog, system, time_service, updates,
 };
 use axum::middleware;
 
@@ -906,6 +906,10 @@ pub(crate) fn proxy_read() -> Router<AppState> {
             get(reverse_proxy::list_tls_options),
         )
         .route(
+            "/api/v1/reverse-proxy/servers-transports",
+            get(reverse_proxy_v2::list_servers_transports),
+        )
+        .route(
             "/api/v1/reverse-proxy/cert-resolvers",
             get(reverse_proxy::list_cert_resolvers),
         )
@@ -1002,6 +1006,15 @@ pub(crate) fn proxy_write() -> Router<AppState> {
         .route(
             "/api/v1/reverse-proxy/tls/options/{id}",
             put(reverse_proxy::update_tls_option).delete(reverse_proxy::delete_tls_option),
+        )
+        .route(
+            "/api/v1/reverse-proxy/servers-transports",
+            post(reverse_proxy_v2::create_servers_transport),
+        )
+        .route(
+            "/api/v1/reverse-proxy/servers-transports/{id}",
+            put(reverse_proxy_v2::update_servers_transport)
+                .delete(reverse_proxy_v2::delete_servers_transport),
         )
         .route(
             "/api/v1/reverse-proxy/cert-resolvers",

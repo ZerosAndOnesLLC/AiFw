@@ -60,6 +60,7 @@ rustls-pemfile = { workspace = true }
 ip_network = "0.4"
 quick-xml = "0.42"
 thiserror = { workspace = true }
+bcrypt = "0.19.3"
 
 [dev-dependencies]
 axum-test = "21"

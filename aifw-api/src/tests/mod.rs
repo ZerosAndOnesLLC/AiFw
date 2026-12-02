@@ -214,6 +214,7 @@ mod cookies;
 mod plugins;
 mod rbac;
 mod resources;
+mod reverse_proxy;
 mod rules;
 mod system;
 mod vpn_pki;
