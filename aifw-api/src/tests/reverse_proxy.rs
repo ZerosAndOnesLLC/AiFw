@@ -128,12 +128,15 @@ async fn generator_emits_servers_transports() {
     );
 }
 
+/// A real MD5-crypt hash TrafficCop 2.0 accepts (from its own tests).
+const APR1: &str = "$apr1$Xy12Ab34$CMRwyEbD4qD9acmonDTWw.";
+
 #[tokio::test]
 async fn middleware_save_rules_for_trafficcop_2() {
     let (server, _) = test_app().await;
     let token = create_user_and_login(&server).await;
 
-    // buffering: rejected at load by 2.0, so refused on save.
+    // buffering: rejected at load by 2.0, so refused on save when enabled…
     let resp = server
         .post(&format!("{RP}/http/middlewares"))
         .authorization_bearer(&token)
@@ -146,21 +149,45 @@ async fn middleware_save_rules_for_trafficcop_2() {
             .unwrap()
             .contains("buffering")
     );
+    // …but a disabled one (what the upgrade leaves) can still be saved.
+    server
+        .post(&format!("{RP}/http/middlewares"))
+        .authorization_bearer(&token)
+        .json(
+            &json!({"name":"buf","middleware_type":"buffering","config_json":"{}","enabled":false}),
+        )
+        .await
+        .assert_status_ok();
 
-    // basicAuth: plaintext hashed on save, existing hashes kept.
+    // basicAuth: plaintext hashed on save, valid hashes kept, malformed refused.
     let created: Value = server
         .post(&format!("{RP}/http/middlewares"))
         .authorization_bearer(&token)
         .json(
             &json!({"name":"auth","middleware_type":"basicAuth","config_json":
-            json!({"users":["alice:s3cret","bob:$apr1$x$y"]}).to_string()}),
+            json!({"users":["alice:s3cret", format!("bob:{APR1}")]}).to_string()}),
         )
         .await
         .json();
     let cfg: Value = serde_json::from_str(created["config_json"].as_str().unwrap()).unwrap();
     let alice = cfg["users"][0].as_str().unwrap();
     assert!(bcrypt::verify("s3cret", alice.strip_prefix("alice:").unwrap()).unwrap());
-    assert_eq!(cfg["users"][1], "bob:$apr1$x$y");
+    assert_eq!(cfg["users"][1], format!("bob:{APR1}"));
+    let resp = server
+        .post(&format!("{RP}/http/middlewares"))
+        .authorization_bearer(&token)
+        .json(
+            &json!({"name":"auth2","middleware_type":"basicAuth","config_json":
+            json!({"users":["eve:$2y$05$abc"]}).to_string()}),
+        )
+        .await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert!(
+        resp.json::<Value>()["message"]
+            .as_str()
+            .unwrap()
+            .contains("malformed")
+    );
 
     // Update path applies the same rules.
     let id = created["id"].as_str().unwrap();
@@ -173,33 +200,117 @@ async fn middleware_save_rules_for_trafficcop_2() {
         )
         .await
         .assert_status_ok();
+
+    // digestAuth: user:password converted to htdigest with the realm.
+    let created: Value = server
+        .post(&format!("{RP}/http/middlewares"))
+        .authorization_bearer(&token)
+        .json(
+            &json!({"name":"dig","middleware_type":"digestAuth","config_json":
+            json!({"realm":"lan","users":["dave:pw"]}).to_string()}),
+        )
+        .await
+        .json();
+    let cfg: Value = serde_json::from_str(created["config_json"].as_str().unwrap()).unwrap();
+    let entry = cfg["users"][0].as_str().unwrap();
+    assert!(
+        entry.starts_with("dave:lan:") && entry.len() == "dave:lan:".len() + 32,
+        "{entry}"
+    );
+
     let list: Value = server
         .get(&format!("{RP}/http/middlewares"))
         .authorization_bearer(&token)
         .await
         .json();
-    let stored = list[0]["config_json"].as_str().unwrap();
-    assert!(!stored.contains("carol:pw"), "{stored}");
+    assert!(!list.to_string().contains("carol:pw"));
+}
+
+#[tokio::test]
+async fn generator_drops_empty_transport_and_validate_reports_problems() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+    // What the UI saves for "Default — verify with public CAs".
+    server
+        .post(&format!("{RP}/http/services"))
+        .authorization_bearer(&token)
+        .json(
+            &json!({"name":"app","service_type":"loadBalancer","config_json":
+            json!({"servers":[{"url":"http://10.0.0.5:8080"}],"serversTransport":""}).to_string()}),
+        )
+        .await
+        .assert_status_ok();
+    // A service pointing at a profile that doesn't exist.
+    server
+        .post(&format!("{RP}/http/services"))
+        .authorization_bearer(&token)
+        .json(
+            &json!({"name":"ghost","service_type":"loadBalancer","config_json":
+            json!({"servers":[{"url":"https://10.0.0.6"}],"serversTransport":"nope"}).to_string()}),
+        )
+        .await
+        .assert_status_ok();
+
+    let msg: Value = server
+        .post(&format!("{RP}/validate"))
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let msg = msg["message"].as_str().unwrap();
+    assert!(msg.starts_with("Configuration invalid"), "{msg}");
+    assert!(
+        msg.contains("service 'ghost' references unknown backend TLS profile 'nope'"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("'app'"),
+        "empty transport is dropped, not reported: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn status_reports_config_problem() {
+    let state = crate::create_app_state_in_memory(plain_auth_settings())
+        .await
+        .unwrap();
+    let pool = state.pool.clone();
+    let server = TestServer::new(crate::build_router(state, None, "*", false));
+    let token = create_user_and_login(&server).await;
+    crate::reverse_proxy_v2::set_problem(&pool, Some("TrafficCop exited on start: Error: x")).await;
+    let st: Value = server
+        .get(&format!("{RP}/status"))
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(st["config_problem"], "TrafficCop exited on start: Error: x");
 }
 
 async fn seed_1x_config(pool: &sqlx::SqlitePool) {
     for (name, cfg) in [
-        // HTTPS backend, no transport → needs legacy transport
+        // HTTPS backend, no transport → legacy transport
         (
             "mattermost",
             json!({"servers":[{"url":"https://172.29.50.221:443"}],"passHostHeader":true}),
         ),
-        // Saved by the UI with an empty transport → still needs one
+        // Saved by the UI with an empty transport → legacy transport
         (
-            "ui-saved",
+            "ui saved",
             json!({"servers":[{"url":"HTTPS://10.0.0.7"}],"serversTransport":""}),
         ),
-        // HTTP backend → untouched
-        ("plain", json!({"servers":[{"url":"http://10.0.0.5:8080"}]})),
-        // HTTPS with a transport already → untouched
+        // 1.x free-text name of a transport that doesn't exist, HTTPS → legacy
         (
-            "pinned",
-            json!({"servers":[{"url":"https://10.0.0.6"}],"serversTransport":"x"}),
+            "typo",
+            json!({"servers":[{"url":"https://10.0.0.8"}],"serversTransport":"missing"}),
+        ),
+        // HTTP backend with an empty transport → key dropped
+        (
+            "plain",
+            json!({"servers":[{"url":"http://10.0.0.5:8080"}],"serversTransport":""}),
+        ),
+        // HTTP backend, nothing to do
+        (
+            "plain2",
+            json!({"servers":[{"url":"http://10.0.0.9:8080"}]}),
         ),
     ] {
         sqlx::query(
@@ -217,10 +328,12 @@ async fn seed_1x_config(pool: &sqlx::SqlitePool) {
         (
             "auth",
             "basicAuth",
-            json!({"users":["alice:plain","bob:$2y$05$abc"]}),
+            json!({"users":["alice:plain", format!("bob:{APR1}"), "mallory:$2y$05$abc"]}),
         ),
+        ("dig", "digestAuth", json!({"users":["dave:pw"]})),
         ("buf", "buffering", json!({"maxRequestBodyBytes": 1})),
         ("hdr", "headers", json!({"customRequestHeaders":{"X":"1"}})),
+        ("ch", "chain", json!({"middlewares":["buf@file","hdr"]})),
     ] {
         sqlx::query(
             "INSERT INTO tc_http_middlewares (id, name, middleware_type, config_json, enabled, created_at) \
@@ -236,7 +349,14 @@ async fn seed_1x_config(pool: &sqlx::SqlitePool) {
     }
     sqlx::query(
         "INSERT INTO tc_http_routers (id, name, rule, service, entry_points, middlewares, priority, enabled, created_at) \
-         VALUES ('r1', 'mm', 'Host(`chat.byteme.sh`)', 'mattermost', '[]', '[\"buf\",\"hdr\"]', 0, 1, 'now')",
+         VALUES ('r1', 'mm', 'Host(`chat.byteme.sh`)', 'mattermost', '[\"web\"]', '[\"buf\",\"hdr\",\"auth\",\"dig\",\"ch\"]', 0, 1, 'now')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tc_entrypoints (id, name, address, config_json, enabled, created_at) \
+         VALUES ('e1', 'web', ':8080', '{\"http\":{\"middlewares\":[\"buf\"]}}', 1, 'now')",
     )
     .execute(pool)
     .await
@@ -245,6 +365,7 @@ async fn seed_1x_config(pool: &sqlx::SqlitePool) {
 
 #[tokio::test]
 async fn compat_migration_keeps_1x_configs_working() {
+    use crate::reverse_proxy_v2::REWRITE_PENDING_KEY;
     let state = crate::create_app_state_in_memory(plain_auth_settings())
         .await
         .unwrap();
@@ -260,35 +381,57 @@ async fn compat_migration_keeps_1x_configs_working() {
     assert_eq!(
         report,
         CompatReport {
-            legacy_tls_services: vec!["mattermost".into(), "ui-saved".into()],
-            hashed_basic_auth: vec!["auth".into()],
+            legacy_tls_services: vec!["mattermost".into(), "typo".into(), "ui saved".into()],
+            dropped_transport_refs: vec!["plain".into()],
+            rewritten_basic_auth: vec!["auth".into()],
+            rewritten_digest_auth: vec!["dig".into()],
             disabled_middlewares: vec!["buf".into()],
         }
     );
-
-    let cfg = yaml(
-        &crate::reverse_proxy::generate_trafficcop_config(&state.pool)
-            .await
-            .unwrap(),
+    let pending: Option<String> = sqlx::query_scalar("SELECT value FROM tc_config WHERE key = ?1")
+        .bind(REWRITE_PENDING_KEY)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap();
+    assert!(
+        pending.is_some(),
+        "config rewrite left pending until it lands"
     );
+
+    let raw = crate::reverse_proxy::generate_trafficcop_config(&state.pool)
+        .await
+        .unwrap();
+    let cfg = yaml(&raw);
     // 1.x never verified backends; behaviour preserved explicitly.
+    let lb = |svc: &str| cfg["http"]["services"][svc]["loadBalancer"].clone();
     assert_eq!(
-        cfg["http"]["services"]["mattermost"]["loadBalancer"]["serversTransport"],
+        lb("mattermost")["serversTransport"],
         "mattermost-legacy-tls"
     );
+    assert_eq!(
+        lb("ui saved")["serversTransport"],
+        "ui-saved-legacy-tls",
+        "name sanitized"
+    );
+    assert_eq!(lb("typo")["serversTransport"], "typo-legacy-tls");
+    assert!(lb("plain")["serversTransport"].is_null());
     assert_eq!(
         cfg["http"]["serversTransports"]["mattermost-legacy-tls"]["insecureSkipVerify"],
         true
     );
-    assert!(cfg["http"]["services"]["plain"]["loadBalancer"]["serversTransport"].is_null());
-    assert_eq!(
-        cfg["http"]["services"]["pinned"]["loadBalancer"]["serversTransport"],
-        "x"
-    );
-    // buffering gone from config and from the router; others kept.
+    // buffering gone from config, the router, the chain and the entrypoint.
     assert!(cfg["http"]["middlewares"]["buf"].is_null());
-    assert_eq!(cfg["http"]["routers"]["mm"]["middlewares"], json!(["hdr"]));
-    // basicAuth plaintext hashed, existing bcrypt kept.
+    assert_eq!(
+        cfg["http"]["routers"]["mm"]["middlewares"],
+        json!(["hdr", "auth", "dig", "ch"])
+    );
+    assert_eq!(
+        cfg["http"]["middlewares"]["ch"]["chain"]["middlewares"],
+        json!(["hdr"])
+    );
+    assert_eq!(cfg["entryPoints"]["web"]["http"]["middlewares"], json!([]));
+    // basicAuth: plaintext hashed (same password), valid hash kept, the
+    // malformed hash (never matched under 1.x) locked but loadable.
     let users = &cfg["http"]["middlewares"]["auth"]["basicAuth"]["users"];
     assert!(
         bcrypt::verify(
@@ -297,7 +440,21 @@ async fn compat_migration_keeps_1x_configs_working() {
         )
         .unwrap()
     );
-    assert_eq!(users[1], "bob:$2y$05$abc");
+    assert_eq!(users[1], format!("bob:{APR1}"));
+    assert_ne!(users[2], "mallory:$2y$05$abc");
+    // digestAuth: 1.x realm pinned, entries htdigest.
+    let dig = &cfg["http"]["middlewares"]["dig"]["digestAuth"];
+    assert_eq!(dig["realm"], "Restricted");
+    assert!(
+        dig["users"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("dave:Restricted:")
+    );
+
+    // The migrated config passes every startup-only TrafficCop 2.0 check.
+    let problems = crate::reverse_proxy_v2::preflight(&cfg).await;
+    assert!(problems.is_empty(), "{problems:#?}");
 
     // Runs once.
     assert!(!migrate_v2_compat(&state.pool).await.unwrap().changed());

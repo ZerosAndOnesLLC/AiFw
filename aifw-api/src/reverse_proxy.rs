@@ -49,6 +49,10 @@ pub struct ReverseProxyStatus {
     pub http_middlewares: u32,
     pub tcp_routers: u32,
     pub udp_routers: u32,
+    /// Why the last apply / upgrade rewrite couldn't bring the proxy up
+    /// (cleared by a successful apply)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_problem: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -536,19 +540,13 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
 
     crate::reverse_proxy_v2::migrate(pool).await?;
-    // TrafficCop 2.0 enforces config 1.x ignored; adapt existing data once
-    // and rewrite the on-disk config so the upgraded binary loads it.
-    match crate::reverse_proxy_v2::migrate_v2_compat(pool).await {
-        Ok(report) if report.changed() => {
-            if let Err(e) = write_config_and_reload(pool).await {
-                tracing::warn!(error = %e, "reverse_proxy: rewriting config after 2.0 compat migration failed");
-            }
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, "reverse_proxy: trafficcop 2.0 compat migration failed")
-        }
+    // TrafficCop 2.0 enforces config 1.x ignored; adapt existing data once,
+    // then regenerate config.yaml. The rewrite is retried on every start
+    // until it lands (see `retry_pending_rewrite`).
+    if let Err(e) = crate::reverse_proxy_v2::migrate_v2_compat(pool).await {
+        tracing::warn!(error = %e, "reverse_proxy: trafficcop 2.0 compat migration failed");
     }
+    retry_pending_rewrite(pool).await;
 
     // Heal sysrc drift on every aifw-api start. Save in the UI writes only
     // the DB; Apply is what flushes rc.conf + service state. If a user
@@ -564,17 +562,13 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Regenerate config.yaml from the DB and, if the proxy is enabled, restart
-/// it. Used after the 2.0 compat migration changes stored config.
-async fn write_config_and_reload(pool: &SqlitePool) -> anyhow::Result<()> {
-    let yaml = generate_trafficcop_config(pool).await?;
-    write_config_file(&yaml).await?;
-    if load_global_config(pool).await.enabled
-        && let Err(e) = aifw_core::sudo::service("trafficcop", "restart").await
-    {
-        tracing::warn!(error = %e, "reverse_proxy: trafficcop restart after config rewrite failed");
-    }
-    Ok(())
+/// Regenerate config.yaml if the 2.0 compat migration left a rewrite
+/// pending. Called at startup and again once the sudo write helper has been
+/// (re)installed, since early in the first start after an update it may
+/// not exist yet.
+pub(crate) async fn retry_pending_rewrite(pool: &SqlitePool) {
+    let enabled = load_global_config(pool).await.enabled;
+    crate::reverse_proxy_v2::rewrite_pending(pool, enabled).await;
 }
 
 /// Reconcile `trafficcop_enable` in rc.conf and the live service state
@@ -975,7 +969,18 @@ pub async fn generate_trafficcop_config(pool: &SqlitePool) -> Result<String, sql
     // HTTP services
     let mut services = serde_json::Map::new();
     for s in &http_services {
-        let config: serde_json::Value = serde_json::from_str(&s.config_json).unwrap_or(json!({}));
+        let mut config: serde_json::Value =
+            serde_json::from_str(&s.config_json).unwrap_or(json!({}));
+        // The UI stores "" for "no backend TLS profile"; TrafficCop 2.0
+        // treats "" as a reference to a profile named "" and won't start.
+        if config
+            .get("serversTransport")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t.trim().is_empty())
+            && let Some(obj) = config.as_object_mut()
+        {
+            obj.remove("serversTransport");
+        }
         let mut sv = serde_json::Map::new();
         sv.insert(s.service_type.clone(), config);
         services.insert(s.name.clone(), serde_json::Value::Object(sv));
@@ -999,7 +1004,7 @@ pub async fn generate_trafficcop_config(pool: &SqlitePool) -> Result<String, sql
     // Backend TLS profiles (TrafficCop 2.0 verifies HTTPS backends)
     let transports: serde_json::Map<String, serde_json::Value> =
         crate::reverse_proxy_v2::fetch_servers_transports(pool)
-            .await
+            .await?
             .into_iter()
             .collect();
     if !transports.is_empty() {
@@ -1262,6 +1267,7 @@ pub async fn rp_status(
         http_middlewares,
         tcp_routers,
         udp_routers,
+        config_problem: crate::reverse_proxy_v2::get_problem(&state.pool).await,
     }))
 }
 
@@ -1334,74 +1340,81 @@ pub async fn update_config(
     }))
 }
 
-const CONFIG_PATH: &str = "/usr/local/etc/trafficcop/config.yaml";
-
-/// Write config.yaml through the narrow `aifw-sudo-write` helper rather
-/// than the broad `sudo tee` grant (#204). The only writer of this path.
-async fn write_config_file(yaml: &str) -> anyhow::Result<()> {
-    aifw_core::sudo::write_file(std::path::Path::new(CONFIG_PATH), yaml.as_bytes()).await?;
-    Ok(())
-}
-
 pub async fn apply_config(State(state): State<AppState>) -> Result<Json<MessageResponse>, Refusal> {
+    use crate::reverse_proxy_v2 as v2;
     let global = load_global_config(&state.pool).await;
     let yaml = generate_trafficcop_config(&state.pool).await.map_err(|e| {
         tracing::error!(error = %e, "reverse proxy apply: generating config failed");
         refuse_internal()
     })?;
 
-    // Never write a config the proxy would refuse: an invalid config.yaml
-    // stops TrafficCop from starting (2.0 fails closed at load).
-    match crate::reverse_proxy_v2::validate_yaml(&yaml).await {
-        Ok(crate::reverse_proxy_v2::Validation::Invalid(reason)) => {
-            return Err(refuse(
-                StatusCode::BAD_REQUEST,
-                format!("Configuration not applied — TrafficCop rejected it: {reason}"),
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::error!(error = %e, "reverse proxy apply: validation failed to run");
-            return Err(refuse_internal());
-        }
+    // Turning the proxy off never needs a loadable config (a fresh install
+    // has no entrypoints, which TrafficCop rejects) — save and stop.
+    if !global.enabled {
+        v2::write_config_file(&yaml).await.map_err(|e| {
+            tracing::error!(error = %e, "reverse proxy apply: writing config failed");
+            refuse_internal()
+        })?;
+        let _ = aifw_core::sudo::service("trafficcop", "stop").await;
+        let _ = aifw_core::sudo::sysrc(&["trafficcop_enable=NO"]).await;
+        v2::set_problem(&state.pool, None).await;
+        return Ok(Json(MessageResponse {
+            message: "TrafficCop config saved, service stopped".to_string(),
+        }));
     }
 
-    write_config_file(&yaml).await.map_err(|e| {
+    // Never write a config TrafficCop would refuse to start on: preflight
+    // covers the rules only enforced at server start, then --validate.
+    if let Err(reason) = v2::check_generated(&yaml).await {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!("Configuration not applied — TrafficCop would not start: {reason}"),
+        ));
+    }
+    v2::write_config_file(&yaml).await.map_err(|e| {
         tracing::error!(error = %e, "reverse proxy apply: writing config failed");
         refuse_internal()
     })?;
-
-    if global.enabled {
-        let _ = aifw_core::sudo::sysrc(&["trafficcop_enable=YES"]).await;
-        let _ = aifw_core::sudo::service("trafficcop", "restart").await;
-        Ok(Json(MessageResponse {
-            message: "TrafficCop config applied and service restarted".to_string(),
-        }))
-    } else {
-        let _ = aifw_core::sudo::service("trafficcop", "stop").await;
-        let _ = aifw_core::sudo::sysrc(&["trafficcop_enable=NO"]).await;
-        Ok(Json(MessageResponse {
-            message: "TrafficCop config saved, service stopped".to_string(),
-        }))
+    if let Err(e) = aifw_core::sudo::sysrc(&["trafficcop_enable=YES"]).await {
+        tracing::warn!(error = %e, "reverse proxy apply: sysrc trafficcop_enable=YES failed");
+    }
+    match v2::restart_and_verify().await {
+        Ok(()) => {
+            v2::set_problem(&state.pool, None).await;
+            Ok(Json(MessageResponse {
+                message: "TrafficCop config applied and service restarted".to_string(),
+            }))
+        }
+        Err(problem) => {
+            v2::set_problem(&state.pool, Some(&problem)).await;
+            Err(refuse(StatusCode::BAD_GATEWAY, problem))
+        }
     }
 }
 
 pub async fn validate_config(
     State(state): State<AppState>,
 ) -> Result<Json<MessageResponse>, StatusCode> {
+    use crate::reverse_proxy_v2 as v2;
     let yaml = generate_trafficcop_config(&state.pool)
         .await
         .map_err(|_| internal())?;
-    let message = match crate::reverse_proxy_v2::validate_yaml(&yaml).await {
-        Ok(crate::reverse_proxy_v2::Validation::Valid) => "Configuration valid.".to_string(),
-        Ok(crate::reverse_proxy_v2::Validation::Invalid(reason)) => {
-            format!("Configuration invalid: {reason}")
+    let problems = match serde_yaml_ng::from_str::<serde_json::Value>(&yaml) {
+        Ok(cfg) => v2::preflight(&cfg).await,
+        Err(e) => vec![format!("generated config isn't valid YAML: {e}")],
+    };
+    let message = if !problems.is_empty() {
+        format!("Configuration invalid: {}", problems.join("; "))
+    } else {
+        match v2::validate_yaml(&yaml).await {
+            Ok(v2::Validation::Valid) => "Configuration valid.".to_string(),
+            Ok(v2::Validation::Invalid(reason)) => format!("Configuration invalid: {reason}"),
+            // "unavailable" makes `aifw reverse-proxy validate` exit non-zero.
+            Ok(v2::Validation::Unavailable) => {
+                "Validation unavailable: TrafficCop isn't installed here".to_string()
+            }
+            Err(e) => format!("Failed to run validation: {e}"),
         }
-        Ok(crate::reverse_proxy_v2::Validation::Unavailable) => {
-            "TrafficCop isn't installed here, so the configuration couldn't be validated."
-                .to_string()
-        }
-        Err(e) => format!("Failed to run validation: {e}"),
     };
     Ok(Json(MessageResponse { message }))
 }
@@ -1819,9 +1832,13 @@ pub async fn create_http_middleware(
     State(state): State<AppState>,
     Json(mut req): Json<HttpMiddlewareReq>,
 ) -> Result<Json<HttpMiddlewareRow>, Refusal> {
-    req.config_json =
-        crate::reverse_proxy_v2::normalize_middleware(&req.middleware_type, &req.config_json)
-            .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
+    req.config_json = crate::reverse_proxy_v2::normalize_middleware(
+        &req.middleware_type,
+        &req.config_json,
+        req.enabled,
+    )
+    .await
+    .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
@@ -1856,9 +1873,13 @@ pub async fn update_http_middleware(
     Path(id): Path<String>,
     Json(mut req): Json<HttpMiddlewareReq>,
 ) -> Result<Json<MessageResponse>, Refusal> {
-    req.config_json =
-        crate::reverse_proxy_v2::normalize_middleware(&req.middleware_type, &req.config_json)
-            .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
+    req.config_json = crate::reverse_proxy_v2::normalize_middleware(
+        &req.middleware_type,
+        &req.config_json,
+        req.enabled,
+    )
+    .await
+    .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
     let result = sqlx::query(
         "UPDATE tc_http_middlewares SET name=?1, middleware_type=?2, config_json=?3, enabled=?4 WHERE id=?5",
     )

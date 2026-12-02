@@ -104,6 +104,11 @@ export function MiddlewareFormModal({
               disabled={!!editing}
               className="w-full bg-gray-900 border border-gray-600 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500 disabled:opacity-60"
             >
+              {/* A type no longer offered (e.g. buffering, disabled by the
+                  TrafficCop 2.0 upgrade) still shows when editing it. */}
+              {!Object.values(MIDDLEWARE_CATEGORIES).some((c) => c.types.includes(formType)) && (
+                <option value={formType}>{formType} (not supported by TrafficCop 2.0 — keep disabled or delete)</option>
+              )}
               {Object.entries(MIDDLEWARE_CATEGORIES).map(([cat, info]) => (
                 <optgroup key={cat} label={info.label}>
                   {info.types.map((t) => (

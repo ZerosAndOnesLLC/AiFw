@@ -19,7 +19,13 @@ export interface ServersTransportForm {
   serverName: string;
   rootCAs: string; // one absolute path per line
   disableHTTP2: boolean;
+  /** Settings the form doesn't edit (client certificates, timeouts, …),
+   *  carried through unchanged so editing a profile never drops them. */
+  extra: Record<string, unknown>;
 }
+
+/** Keys the form manages; everything else rides in `extra`. */
+const MANAGED_KEYS = ["insecureSkipVerify", "rootCAs", "serverName", "disableHTTP2"];
 
 export const defaultServersTransportForm: ServersTransportForm = {
   name: "",
@@ -27,6 +33,7 @@ export const defaultServersTransportForm: ServersTransportForm = {
   serverName: "",
   rootCAs: "",
   disableHTTP2: false,
+  extra: {},
 };
 
 /** Names auto-created by the 2.0 upgrade to keep 1.x behaviour. */
@@ -46,11 +53,12 @@ export function parseTransport(t: ServersTransport): ServersTransportForm {
     serverName: typeof cfg.serverName === "string" ? cfg.serverName : "",
     rootCAs: cas.join("\n"),
     disableHTTP2: cfg.disableHTTP2 === true,
+    extra: Object.fromEntries(Object.entries(cfg).filter(([k]) => !MANAGED_KEYS.includes(k))),
   };
 }
 
 export function transportConfigJson(f: ServersTransportForm): string {
-  const cfg: Record<string, unknown> = {};
+  const cfg: Record<string, unknown> = { ...f.extra };
   if (f.mode === "insecure") cfg.insecureSkipVerify = true;
   if (f.mode === "custom_ca") {
     cfg.rootCAs = f.rootCAs.split("\n").map((s) => s.trim()).filter(Boolean);

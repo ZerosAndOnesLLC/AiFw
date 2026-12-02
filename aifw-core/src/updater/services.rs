@@ -15,12 +15,15 @@ pub(super) const RESTARTABLE_SERVICES: &[&str] = &[
     "rdns",
     "rdhcpd",
     "rtime",
-    "trafficcop",
     "aifw_daemon",
     // aifw_ids must be restarted before aifw_api — aifw_api REQUIREs aifw_ids,
     // and the API connects to the IDS IPC socket on startup.
     "aifw_ids",
     "aifw_api",
+    // After aifw_api: on start the API migrates stored reverse-proxy config
+    // for the installed TrafficCop (e.g. 1.x -> 2.0) and rewrites
+    // config.yaml, so the new binary must not start on the old file first.
+    "trafficcop",
     // Watchdog last so it doesn't observe transient down-states during
     // the bounce window and redundantly try to start things.
     "aifw_watchdog",

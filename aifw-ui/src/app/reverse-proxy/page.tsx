@@ -13,6 +13,8 @@ interface ReverseProxyStatus {
   http_middlewares: number;
   tcp_routers: number;
   udp_routers: number;
+  /** Why the last apply / upgrade couldn't bring the proxy up */
+  config_problem?: string;
 }
 
 interface GlobalConfig {
@@ -179,6 +181,17 @@ export default function ReverseProxyPage() {
           }`}
         >
           {feedback.msg}
+        </div>
+      )}
+
+      {status?.config_problem && (
+        <div
+          role="alert"
+          className="px-4 py-3 rounded-lg text-sm border bg-red-500/10 border-red-500/30 text-red-300"
+        >
+          <p className="font-medium">The reverse proxy needs attention</p>
+          <p className="text-xs mt-1 break-words">{status.config_problem}</p>
+          <p className="text-xs mt-1 text-red-300/70">Fix the item above, then Apply. This clears once the proxy starts.</p>
         </div>
       )}
 
