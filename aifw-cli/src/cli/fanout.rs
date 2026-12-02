@@ -123,6 +123,7 @@ pub const READ_ONLY_PATHS: &[&str] = &[
     "reverse-proxy udp-services",
     "reverse-proxy tls-certs",
     "reverse-proxy tls-options",
+    "reverse-proxy servers-transports",
     "reverse-proxy cert-resolvers",
     "multiwan instances",
     "multiwan gateways",

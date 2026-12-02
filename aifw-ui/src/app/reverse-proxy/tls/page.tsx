@@ -15,6 +15,15 @@ import {
   parseCertResolverJson,
 } from "@/lib/api/reverse-proxy/tls";
 import { useTlsCerts } from "@/hooks/useTlsCerts";
+import { useBackendTls } from "@/hooks/useBackendTls";
+import {
+  type ServersTransport,
+  type ServersTransportForm,
+  defaultServersTransportForm,
+  parseTransport,
+} from "@/lib/api/reverse-proxy/transports";
+import { BackendTlsSection } from "./components/BackendTlsSection";
+import { BackendTlsModal } from "./components/BackendTlsModal";
 import { TlsCertsSection } from "./components/TlsCertsSection";
 import { TlsOptionsSection } from "./components/TlsOptionsSection";
 import { CertResolversSection } from "./components/CertResolversSection";
@@ -42,6 +51,20 @@ export default function TlsCertsPage() {
     setDeleteTarget,
     confirmDelete,
   } = useTlsCerts();
+  const backendTls = useBackendTls();
+
+  // Backend TLS modal
+  const [btlsOpen, setBtlsOpen] = useState(false);
+  const [btlsEditingId, setBtlsEditingId] = useState<string | null>(null);
+  const [btlsForm, setBtlsForm] = useState<ServersTransportForm>(defaultServersTransportForm);
+  const openBackendTls = (t: ServersTransport | null) => {
+    setBtlsEditingId(t?.id ?? null);
+    setBtlsForm(t ? parseTransport(t) : defaultServersTransportForm);
+    setBtlsOpen(true);
+  };
+  const deleteBackendTls = (t: ServersTransport) => {
+    if (confirm(`Delete backend TLS profile "${t.name}"?`)) void backendTls.remove(t);
+  };
 
   // Cert modal
   const [certModalOpen, setCertModalOpen] = useState(false);
@@ -168,6 +191,25 @@ export default function TlsCertsPage() {
         onDelete={(id) => setDeleteTarget({ type: "option", id })}
       />
 
+      {/* Backend TLS (serversTransports) */}
+      {backendTls.feedback && (
+        <div
+          className={`px-4 py-3 rounded-lg text-sm border ${
+            backendTls.feedback.type === "success"
+              ? "bg-green-500/10 border-green-500/30 text-green-400"
+              : "bg-red-500/10 border-red-500/30 text-red-400"
+          }`}
+        >
+          {backendTls.feedback.msg}
+        </div>
+      )}
+      <BackendTlsSection
+        transports={backendTls.transports}
+        onAdd={() => openBackendTls(null)}
+        onEdit={openBackendTls}
+        onDelete={deleteBackendTls}
+      />
+
       {/* Section 3: Certificate Resolvers (ACME) */}
       <CertResolversSection
         resolvers={resolvers}
@@ -209,6 +251,20 @@ export default function TlsCertsPage() {
           submitting={resolverSubmitting}
           onCancel={closeResolverModal}
           onSubmit={() => saveResolver(resolverForm, editingResolverId, closeResolverModal)}
+        />
+      )}
+
+      {/* Backend TLS Modal */}
+      {btlsOpen && (
+        <BackendTlsModal
+          editing={btlsEditingId !== null}
+          form={btlsForm}
+          setForm={setBtlsForm}
+          submitting={backendTls.submitting}
+          onCancel={() => setBtlsOpen(false)}
+          onSubmit={async () => {
+            if (await backendTls.save(btlsForm, btlsEditingId)) setBtlsOpen(false);
+          }}
         />
       )}
 

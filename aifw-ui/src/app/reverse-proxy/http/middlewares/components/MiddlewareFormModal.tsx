@@ -5,6 +5,7 @@ import {
   HttpMiddleware,
   HttpMiddlewareBody,
   MIDDLEWARE_CATEGORIES,
+  PASSTHROUGH_MIDDLEWARES,
   defaultConfigForType,
 } from "@/lib/api/reverse-proxy/middlewares";
 import { Toggle } from "./Toggle";
@@ -108,6 +109,7 @@ export function MiddlewareFormModal({
                   {info.types.map((t) => (
                     <option key={t} value={t}>
                       {t}
+                      {PASSTHROUGH_MIDDLEWARES.has(t) ? " (not applied by TrafficCop yet)" : ""}
                     </option>
                   ))}
                 </optgroup>

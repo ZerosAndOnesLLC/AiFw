@@ -56,6 +56,8 @@ pub enum ReverseProxyCmd {
     TlsCerts(Coll),
     /// TLS options
     TlsOptions(Coll),
+    /// Backend TLS profiles (serversTransports): how HTTPS backends are verified
+    ServersTransports(Coll),
     /// ACME certificate resolvers
     CertResolvers(Coll),
     // ---- legacy list shortcuts ----
@@ -245,6 +247,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ReverseProxyCmd) -> anyhow::Result<()> {
         ReverseProxyCmd::TlsCerts(c) => coll(ctx, &client, &format!("{base}/tls/certs"), c).await,
         ReverseProxyCmd::TlsOptions(c) => {
             coll(ctx, &client, &format!("{base}/tls/options"), c).await
+        }
+        ReverseProxyCmd::ServersTransports(c) => {
+            coll(ctx, &client, &format!("{base}/servers-transports"), c).await
         }
         ReverseProxyCmd::CertResolvers(c) => {
             coll(ctx, &client, &format!("{base}/cert-resolvers"), c).await

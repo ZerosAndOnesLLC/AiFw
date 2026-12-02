@@ -19,6 +19,22 @@ fn internal() -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+/// A refusal with a reason the UI can show.
+type Refusal = (StatusCode, Json<MessageResponse>);
+
+fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal {
+    (
+        status,
+        Json(MessageResponse {
+            message: message.into(),
+        }),
+    )
+}
+
+fn refuse_internal() -> Refusal {
+    refuse(internal(), "operation failed; see the API log")
+}
+
 // ============================================================
 // Types — Status & Config
 // ============================================================
@@ -519,6 +535,21 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    crate::reverse_proxy_v2::migrate(pool).await?;
+    // TrafficCop 2.0 enforces config 1.x ignored; adapt existing data once
+    // and rewrite the on-disk config so the upgraded binary loads it.
+    match crate::reverse_proxy_v2::migrate_v2_compat(pool).await {
+        Ok(report) if report.changed() => {
+            if let Err(e) = write_config_and_reload(pool).await {
+                tracing::warn!(error = %e, "reverse_proxy: rewriting config after 2.0 compat migration failed");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "reverse_proxy: trafficcop 2.0 compat migration failed")
+        }
+    }
+
     // Heal sysrc drift on every aifw-api start. Save in the UI writes only
     // the DB; Apply is what flushes rc.conf + service state. If a user
     // saved-without-applying (the bug we just fixed in v5.96.3) their
@@ -530,6 +561,19 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         tracing::warn!(error = %e, "reverse_proxy: trafficcop service-state reconcile failed (non-fatal)");
     }
 
+    Ok(())
+}
+
+/// Regenerate config.yaml from the DB and, if the proxy is enabled, restart
+/// it. Used after the 2.0 compat migration changes stored config.
+async fn write_config_and_reload(pool: &SqlitePool) -> anyhow::Result<()> {
+    let yaml = generate_trafficcop_config(pool).await?;
+    write_config_file(&yaml).await?;
+    if load_global_config(pool).await.enabled
+        && let Err(e) = aifw_core::sudo::service("trafficcop", "restart").await
+    {
+        tracing::warn!(error = %e, "reverse_proxy: trafficcop restart after config rewrite failed");
+    }
     Ok(())
 }
 
@@ -952,6 +996,19 @@ pub async fn generate_trafficcop_config(pool: &SqlitePool) -> Result<String, sql
         http.insert("middlewares".to_string(), serde_json::Value::Object(mws));
     }
 
+    // Backend TLS profiles (TrafficCop 2.0 verifies HTTPS backends)
+    let transports: serde_json::Map<String, serde_json::Value> =
+        crate::reverse_proxy_v2::fetch_servers_transports(pool)
+            .await
+            .into_iter()
+            .collect();
+    if !transports.is_empty() {
+        http.insert(
+            "serversTransports".to_string(),
+            serde_json::Value::Object(transports),
+        );
+    }
+
     if !http.is_empty() {
         root.insert("http".to_string(), serde_json::Value::Object(http));
     }
@@ -1277,20 +1334,42 @@ pub async fn update_config(
     }))
 }
 
-pub async fn apply_config(
-    State(state): State<AppState>,
-) -> Result<Json<MessageResponse>, StatusCode> {
-    let global = load_global_config(&state.pool).await;
-    let yaml = generate_trafficcop_config(&state.pool)
-        .await
-        .map_err(|_| internal())?;
+const CONFIG_PATH: &str = "/usr/local/etc/trafficcop/config.yaml";
 
-    // Write YAML config through the narrow `aifw-sudo-write` helper
-    // rather than the broad `sudo tee` grant (#204).
-    let config_path = "/usr/local/etc/trafficcop/config.yaml";
-    aifw_core::sudo::write_file(std::path::Path::new(config_path), yaml.as_bytes())
-        .await
-        .map_err(|_| internal())?;
+/// Write config.yaml through the narrow `aifw-sudo-write` helper rather
+/// than the broad `sudo tee` grant (#204). The only writer of this path.
+async fn write_config_file(yaml: &str) -> anyhow::Result<()> {
+    aifw_core::sudo::write_file(std::path::Path::new(CONFIG_PATH), yaml.as_bytes()).await?;
+    Ok(())
+}
+
+pub async fn apply_config(State(state): State<AppState>) -> Result<Json<MessageResponse>, Refusal> {
+    let global = load_global_config(&state.pool).await;
+    let yaml = generate_trafficcop_config(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "reverse proxy apply: generating config failed");
+        refuse_internal()
+    })?;
+
+    // Never write a config the proxy would refuse: an invalid config.yaml
+    // stops TrafficCop from starting (2.0 fails closed at load).
+    match crate::reverse_proxy_v2::validate_yaml(&yaml).await {
+        Ok(crate::reverse_proxy_v2::Validation::Invalid(reason)) => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!("Configuration not applied — TrafficCop rejected it: {reason}"),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "reverse proxy apply: validation failed to run");
+            return Err(refuse_internal());
+        }
+    }
+
+    write_config_file(&yaml).await.map_err(|e| {
+        tracing::error!(error = %e, "reverse proxy apply: writing config failed");
+        refuse_internal()
+    })?;
 
     if global.enabled {
         let _ = aifw_core::sudo::sysrc(&["trafficcop_enable=YES"]).await;
@@ -1313,43 +1392,18 @@ pub async fn validate_config(
     let yaml = generate_trafficcop_config(&state.pool)
         .await
         .map_err(|_| internal())?;
-
-    // #67: create-new + 0600 so a pre-planted path/symlink is refused
-    // rather than followed, and the config (which can carry TLS material)
-    // is never world-readable.
-    let tmp_path = format!("/tmp/trafficcop-validate-{}.yaml", uuid::Uuid::new_v4());
-    aifw_common::secure_fs::write_private_new(&tmp_path, yaml.as_bytes())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "reverse-proxy validate: temp config write failed");
-            internal()
-        })?;
-
-    let output = Command::new("trafficcop")
-        .args(["--validate", "--configFile", &tmp_path])
-        .output()
-        .await;
-
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-
-    match output {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-            if o.status.success() {
-                Ok(Json(MessageResponse {
-                    message: format!("Configuration valid. {}", stdout.trim()),
-                }))
-            } else {
-                Ok(Json(MessageResponse {
-                    message: format!("Configuration invalid: {} {}", stdout.trim(), stderr.trim()),
-                }))
-            }
+    let message = match crate::reverse_proxy_v2::validate_yaml(&yaml).await {
+        Ok(crate::reverse_proxy_v2::Validation::Valid) => "Configuration valid.".to_string(),
+        Ok(crate::reverse_proxy_v2::Validation::Invalid(reason)) => {
+            format!("Configuration invalid: {reason}")
         }
-        Err(e) => Ok(Json(MessageResponse {
-            message: format!("Failed to run validation: {}", e),
-        })),
-    }
+        Ok(crate::reverse_proxy_v2::Validation::Unavailable) => {
+            "TrafficCop isn't installed here, so the configuration couldn't be validated."
+                .to_string()
+        }
+        Err(e) => format!("Failed to run validation: {e}"),
+    };
+    Ok(Json(MessageResponse { message }))
 }
 
 // ============================================================
@@ -1763,8 +1817,11 @@ pub async fn list_http_middlewares(
 
 pub async fn create_http_middleware(
     State(state): State<AppState>,
-    Json(req): Json<HttpMiddlewareReq>,
-) -> Result<Json<HttpMiddlewareRow>, StatusCode> {
+    Json(mut req): Json<HttpMiddlewareReq>,
+) -> Result<Json<HttpMiddlewareRow>, Refusal> {
+    req.config_json =
+        crate::reverse_proxy_v2::normalize_middleware(&req.middleware_type, &req.config_json)
+            .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
@@ -1779,7 +1836,10 @@ pub async fn create_http_middleware(
     .bind(&now)
     .execute(&state.pool)
     .await
-    .map_err(|_| internal())?;
+    .map_err(|e| {
+        tracing::error!(error = %e, "reverse proxy: creating middleware failed");
+        refuse_internal()
+    })?;
 
     Ok(Json(HttpMiddlewareRow {
         id,
@@ -1794,8 +1854,11 @@ pub async fn create_http_middleware(
 pub async fn update_http_middleware(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<HttpMiddlewareReq>,
-) -> Result<Json<MessageResponse>, StatusCode> {
+    Json(mut req): Json<HttpMiddlewareReq>,
+) -> Result<Json<MessageResponse>, Refusal> {
+    req.config_json =
+        crate::reverse_proxy_v2::normalize_middleware(&req.middleware_type, &req.config_json)
+            .map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
     let result = sqlx::query(
         "UPDATE tc_http_middlewares SET name=?1, middleware_type=?2, config_json=?3, enabled=?4 WHERE id=?5",
     )
@@ -1806,10 +1869,13 @@ pub async fn update_http_middleware(
     .bind(&id)
     .execute(&state.pool)
     .await
-    .map_err(|_| internal())?;
+    .map_err(|e| {
+        tracing::error!(error = %e, "reverse proxy: updating middleware failed");
+        refuse_internal()
+    })?;
 
     if result.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(refuse(StatusCode::NOT_FOUND, "middleware not found"));
     }
 
     Ok(Json(MessageResponse {

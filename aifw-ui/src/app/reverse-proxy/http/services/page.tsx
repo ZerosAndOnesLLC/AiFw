@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { type ServersTransport, listServersTransports } from "@/lib/api/reverse-proxy/transports";
+import { BackendTlsField } from "./components/BackendTlsField";
 import { api } from "@/lib/api";
 import { Toggle as Switch } from "@/components/ui/Toggle";
 
@@ -231,7 +233,7 @@ function Toggle({ value, onChange, label }: { value: boolean; onChange: (v: bool
 
 /* ────────────────────────── Sub-forms ────────────────────────── */
 
-function LoadBalancerForm({ config, setConfig }: { config: LbConfig; setConfig: (c: LbConfig) => void }) {
+function LoadBalancerForm({ config, setConfig, transports }: { config: LbConfig; setConfig: (c: LbConfig) => void; transports: ServersTransport[] }) {
   const addServer = () => setConfig({ ...config, servers: [...config.servers, { url: "", weight: 1 }] });
   const removeServer = (i: number) => setConfig({ ...config, servers: config.servers.filter((_, idx) => idx !== i) });
   const updateServer = (i: number, field: keyof LbServer, val: string | number) => {
@@ -292,17 +294,14 @@ function LoadBalancerForm({ config, setConfig }: { config: LbConfig; setConfig: 
         label="Pass Host Header"
       />
 
-      {/* Servers Transport */}
-      <div>
-        <label className={labelCls}>Servers Transport</label>
-        <input
-          type="text"
-          value={config.serversTransport}
-          onChange={(e) => setConfig({ ...config, serversTransport: e.target.value })}
-          placeholder="Optional transport name"
-          className={inputCls}
-        />
-      </div>
+      <BackendTlsField
+        transports={transports}
+        value={config.serversTransport || ""}
+        onChange={(v) => setConfig({ ...config, serversTransport: v })}
+        serverUrls={config.servers.map((s) => s.url)}
+        labelCls={labelCls}
+        selectCls={inputCls}
+      />
 
       {/* Sticky Sessions */}
       <CollapsibleSection title="Sticky Sessions">
@@ -637,6 +636,7 @@ export default function HttpServicesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [transports, setTransports] = useState<ServersTransport[]>([]);
 
   /* Form state */
   const [formName, setFormName] = useState("");
@@ -649,6 +649,8 @@ export default function HttpServicesPage() {
   /* ── Fetch ─────────────────────────── */
 
   const fetchServices = useCallback(async () => {
+    // Best-effort: the Backend TLS dropdown just stays empty without it.
+    listServersTransports().then(setTransports).catch(() => setTransports([]));
     try {
       setError(null);
       const json = await api.get<HttpService[] | { data?: HttpService[] }>("/api/v1/reverse-proxy/http/services");
@@ -919,6 +921,7 @@ export default function HttpServicesPage() {
                   <LoadBalancerForm
                     config={formConfig as LbConfig}
                     setConfig={(c) => setFormConfig(c)}
+                    transports={transports}
                   />
                 )}
                 {formType === "weighted" && (

@@ -121,7 +121,9 @@ export function MiddlewareTypeForm({
         <div className="space-y-3">
           <div>
             <label className={labelCls}>
-              Users (one {formType === "basicAuth" ? "user:hash" : "user:realm:hash"} per line)
+              {formType === "basicAuth"
+                ? "Users (one user:password or user:hash per line — passwords are hashed on save)"
+                : "Users (one user:realm:HA1 per line, htdigest format)"}
             </label>
             <textarea
               rows={4}
@@ -132,7 +134,7 @@ export function MiddlewareTypeForm({
                   e.target.value.split("\n").filter((l: string) => l.trim())
                 )
               }
-              placeholder={formType === "basicAuth" ? "user:$apr1$..." : "user:realm:hash"}
+              placeholder={formType === "basicAuth" ? "alice:correct-horse\nbob:$2y$05$..." : "user:realm:hash"}
               className={textareaCls}
             />
           </div>

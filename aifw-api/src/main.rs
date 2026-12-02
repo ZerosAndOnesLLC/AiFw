@@ -24,6 +24,7 @@ mod opnsense;
 mod pf_conf_patch;
 mod plugins;
 mod reverse_proxy;
+mod reverse_proxy_v2;
 mod router;
 mod routes;
 mod syslog;
