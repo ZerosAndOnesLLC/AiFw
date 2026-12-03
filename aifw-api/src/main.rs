@@ -1286,7 +1286,7 @@ fn ensure_tls_cert(cert_path: &std::path::Path, key_path: &std::path::Path) -> a
 /// recovers without waiting for the operator to click "Restart Now" on
 /// the very first boot of the new version.
 #[cfg(target_os = "freebsd")]
-async fn ensure_rc_services_enabled() {
+async fn ensure_rc_services_enabled(pool: &SqlitePool) {
     use tokio::process::Command;
 
     // Self-bootstrap libexec scripts FIRST, before kicking the watchdog
@@ -1297,7 +1297,7 @@ async fn ensure_rc_services_enabled() {
     aifw_core::updater::ensure_libexec_scripts().await;
     // The TrafficCop 2.0 config rewrite needs the aifw-sudo-write helper
     // just (re)installed above; retry it now if startup couldn't.
-    reverse_proxy::retry_pending_rewrite(&pool).await;
+    reverse_proxy::retry_pending_rewrite(pool).await;
     // SEC-C1: runtime sudoers patching removed. The /usr/sbin/daemon -f
     // grant is now shipped in the canonical sudoers file written at
     // install time by deploy.sh / aifw-setup. Appliances that upgrade
@@ -1322,7 +1322,7 @@ async fn ensure_rc_services_enabled() {
 }
 
 #[cfg(not(target_os = "freebsd"))]
-async fn ensure_rc_services_enabled() {}
+async fn ensure_rc_services_enabled(_pool: &SqlitePool) {}
 
 /// Ensure AiFw anchor hooks in /usr/local/etc/aifw/pf.conf.aifw are present
 /// and in evaluation order.
@@ -1721,7 +1721,7 @@ async fn async_main() -> anyhow::Result<()> {
     // shipped before aifw_ids. Sets the rcvar and starts aifw_ids if it
     // wasn't already running. See `ensure_rc_services_enabled` for the
     // full reasoning.
-    ensure_rc_services_enabled().await;
+    ensure_rc_services_enabled(&state.pool).await;
     // #205: keep the newsyslog fragment in step with the stored policy.
     aifw_core::log_rotation::ensure_applied(&state.pool).await;
 
