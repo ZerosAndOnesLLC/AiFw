@@ -96,6 +96,13 @@ Deliberately **not** offered: IKEv1 (deprecated, RFC 9395), AH, and transport mo
 
 Defaults: `aes256gcm16-prfsha256-ecp256` (IKE) / `aes256gcm16-ecp256` (ESP), 4h IKE / 1h child rekey, 30s DPD.
 
+**Post-quantum (opt-in).** The proposal allowlist accepts the ML-KEM key exchanges from strongSwan 6's `ml` plugin (`mlkem768`, `mlkem1024`), both on their own and as RFC 9370 additional key exchanges behind a `ke1_`..`ke7_` prefix. A hybrid proposal keeps the classic group and adds ML-KEM on top, so the SA stays secure if either one holds:
+
+- IKE: `aes256gcm16-prfsha384-ecp384-ke1_mlkem768`
+- ESP: `aes256gcm16-ecp384-ke1_mlkem768`
+
+Both peers must run strongSwan 6.0+ (or another IKEv2 stack with RFC 9370 + ML-KEM support) with the `ml` plugin loaded; check with `swanctl --list-algs`. The defaults stay classic-only so existing peers keep interoperating.
+
 ### Quickstart (PSK site-to-site)
 
 In the Web UI, go to **VPN &rarr; IPsec Tunnels &rarr; Add IPsec Tunnel**: name, remote endpoint, the subnets on each side, and a pre-shared key (16+ characters). Or via the API:
@@ -185,7 +192,7 @@ aifw vpn remove <uuid>
 | Field | Default | Notes |
 |---|---|---|
 | Anchor name | `aifw-vpn` | All WG/IPsec pass rules live here |
-| `ike_proposal` (IPsec) | `aes256gcm16-prfsha256-ecp256` | swanctl proposal string, validated against a curated allowlist |
+| `ike_proposal` (IPsec) | `aes256gcm16-prfsha256-ecp256` | swanctl proposal string, validated against a curated allowlist (includes `mlkem768`/`mlkem1024` and `ke1_`..`ke7_` additional key exchanges) |
 | `esp_proposal` (IPsec) | `aes256gcm16-ecp256` | AEAD + PFS group |
 | `ike_lifetime_secs` / `esp_lifetime_secs` | `14400` / `3600` | Rekey times |
 | `dpd_delay_secs` (IPsec) | `30` | `0` disables dead-peer detection |

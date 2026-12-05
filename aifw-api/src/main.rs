@@ -1228,6 +1228,9 @@ async fn pfsync_state_count_from_si() -> u64 {
     }
 }
 
+/// Validity of the self-signed web UI/API certificate generated on first start.
+const SELF_SIGNED_CERT_VALIDITY_DAYS: i64 = 397;
+
 fn ensure_tls_cert(cert_path: &std::path::Path, key_path: &std::path::Path) -> anyhow::Result<()> {
     if cert_path.exists() && key_path.exists() {
         info!("Using existing TLS certificate: {}", cert_path.display());
@@ -1254,6 +1257,13 @@ fn ensure_tls_cert(cert_path: &std::path::Path, key_path: &std::path::Path) -> a
         rcgen::DnType::OrganizationName,
         rcgen::DnValue::Utf8String("AiFw".to_string()),
     );
+
+    // Explicit validity instead of rcgen's 1975..4096 default: 397 days is the
+    // CA/Browser Forum ceiling browsers enforce for TLS server certificates.
+    // Backdated a day to tolerate clock skew on clients.
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(SELF_SIGNED_CERT_VALIDITY_DAYS);
 
     let key_pair = rcgen::KeyPair::generate()?;
     let cert = params.self_signed(&key_pair)?;
