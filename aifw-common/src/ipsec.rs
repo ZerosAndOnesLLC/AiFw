@@ -147,6 +147,14 @@ const PROPOSAL_TOKENS: &[&str] = &[
     "prfsha256",
     "prfsha384",
     "prfsha512",
+];
+
+/// Key exchange methods: classic (EC)DH groups plus the ML-KEM post-quantum
+/// KEMs from strongSwan 6's `ml` plugin. Valid on their own (the IKE_SA_INIT
+/// key exchange, or the ESP PFS group) or behind a `ke1_`..`ke7_` prefix as
+/// an RFC 9370 additional key exchange, e.g.
+/// `aes256gcm16-prfsha384-ecp384-ke1_mlkem768` for a hybrid classic + PQ SA.
+const KE_METHOD_TOKENS: &[&str] = &[
     // DH groups
     "ecp256",
     "ecp384",
@@ -155,7 +163,29 @@ const PROPOSAL_TOKENS: &[&str] = &[
     "modp2048",
     "modp3072",
     "modp4096",
+    // ML-KEM (FIPS 203)
+    "mlkem768",
+    "mlkem1024",
 ];
+
+/// Highest RFC 9370 additional key exchange slot (`ke1_` .. `ke7_`).
+const MAX_ADDITIONAL_KE: u8 = 7;
+
+/// Is `token` an allowed proposal token? Accepts the plain allowlists and
+/// `ke<N>_<method>` additional key exchanges with N in 1..=7.
+fn proposal_token_allowed(token: &str) -> bool {
+    if PROPOSAL_TOKENS.contains(&token) || KE_METHOD_TOKENS.contains(&token) {
+        return true;
+    }
+    let Some((prefix, method)) = token.split_once('_') else {
+        return false;
+    };
+    let slot_ok = prefix
+        .strip_prefix("ke")
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=MAX_ADDITIONAL_KE).contains(&n));
+    slot_ok && KE_METHOD_TOKENS.contains(&method)
+}
 
 /// Validate a swanctl proposal string: dash-separated tokens, each from
 /// the curated allowlist. `kind` names the field in error messages.
@@ -166,10 +196,12 @@ pub fn validate_proposal(kind: &str, proposal: &str) -> crate::Result<()> {
         )));
     }
     for token in proposal.split('-') {
-        if !PROPOSAL_TOKENS.contains(&token) {
+        if !proposal_token_allowed(token) {
             return Err(crate::AifwError::Validation(format!(
-                "{kind} proposal token not supported: {token:?} (allowed: {})",
-                PROPOSAL_TOKENS.join(", ")
+                "{kind} proposal token not supported: {token:?} (allowed: {}, {}, \
+                 or ke1_..ke{MAX_ADDITIONAL_KE}_<key exchange> for an additional key exchange)",
+                PROPOSAL_TOKENS.join(", "),
+                KE_METHOD_TOKENS.join(", ")
             )));
         }
     }
@@ -622,6 +654,35 @@ mod tests {
         t.ike_proposal = "aes256gcm16-prfsha256-ecp256".to_string();
         t.esp_proposal = "aes256gcm16\nevil".to_string();
         assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn pq_hybrid_proposals_accepted() {
+        let mut t = base_tunnel();
+        t.ike_proposal = "aes256gcm16-prfsha384-ecp384-ke1_mlkem768".to_string();
+        t.esp_proposal = "aes256gcm16-ecp384-ke1_mlkem768".to_string();
+        t.validate().unwrap();
+        t.ike_proposal = "aes256gcm16-prfsha384-curve25519-ke1_mlkem768-ke2_mlkem1024".to_string();
+        t.validate().unwrap();
+        // ML-KEM as the sole key exchange.
+        t.ike_proposal = "aes256gcm16-prfsha384-mlkem1024".to_string();
+        t.validate().unwrap();
+    }
+
+    #[test]
+    fn bad_additional_ke_rejected() {
+        for bad in [
+            "aes256gcm16-prfsha256-ecp256-ke0_mlkem768",
+            "aes256gcm16-prfsha256-ecp256-ke8_mlkem768",
+            "aes256gcm16-prfsha256-ecp256-ke1_aes256",
+            "aes256gcm16-prfsha256-ecp256-ke1_",
+            "aes256gcm16-prfsha256-ecp256-kex_mlkem768",
+            "aes256gcm16-prfsha256-ecp256-mlkem512",
+        ] {
+            let mut t = base_tunnel();
+            t.ike_proposal = bad.to_string();
+            assert!(t.validate().is_err(), "{bad} should be rejected");
+        }
     }
 
     #[test]
