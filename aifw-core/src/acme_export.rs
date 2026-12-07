@@ -131,7 +131,7 @@ async fn run_webhook(cert: &AcmeCert, cfg: &serde_json::Value) -> Result<(), Str
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    crate::net_safety::validate_outbound_url(url).await?;
+    let target = crate::net_safety::resolve_outbound_url(url).await?;
 
     let body = serde_json::json!({
         "common_name": cert.common_name,
@@ -142,8 +142,13 @@ async fn run_webhook(cert: &AcmeCert, cfg: &serde_json::Value) -> Result<(), Str
         "key_pem":   cert.key_pem,
     });
 
+    // This POST carries the private key: pin the connection to the
+    // addresses the SSRF check approved (no DNS rebinding) and refuse
+    // redirects (no bounce to an internal host).
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&target.host, &target.addrs)
         .build()
         .map_err(|e| format!("reqwest build: {e}"))?;
     let mut req = client.post(url).json(&body);

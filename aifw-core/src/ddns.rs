@@ -407,9 +407,26 @@ async fn interface_ip(name: &str, want_v6: bool) -> Result<IpAddr, String> {
 /// Query a public IP-echo service. We force the resolver family so a v4
 /// query doesn't accidentally reach a v6 endpoint and vice versa.
 async fn public_ip(url: &str, want_v6: bool) -> Result<IpAddr, String> {
-    crate::net_safety::validate_outbound_url(url).await?;
+    let target = crate::net_safety::resolve_outbound_url(url).await?;
+    // Pin to the checked addresses of the wanted family (no DNS rebinding)
+    // and refuse redirects (no bounce to an internal host).
+    let addrs: Vec<_> = target
+        .addrs
+        .iter()
+        .copied()
+        .filter(|a| a.is_ipv6() == want_v6)
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "{} has no {} address",
+            target.host,
+            if want_v6 { "IPv6" } else { "IPv4" }
+        ));
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&target.host, &addrs)
         .local_address(if want_v6 {
             Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
         } else {
