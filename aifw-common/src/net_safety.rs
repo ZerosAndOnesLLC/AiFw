@@ -6,13 +6,28 @@
 //! these checks, a compromised admin account can steer the daemon at
 //! 127.0.0.1, RFC1918, cloud metadata endpoints, or `file://` local paths.
 //!
-//! DNS rebinding is partially mitigated: we resolve up front and check
-//! every returned address. For complete protection the caller would need
-//! a connect-time hook; this is a best-effort pre-flight.
+//! DNS rebinding: [`validate_outbound_url`] alone is a pre-flight — the HTTP
+//! client re-resolves at connect time, so a rebinding resolver can hand it a
+//! different (internal) address. Callers that need full protection use
+//! [`resolve_outbound_url`] and pin the client to the checked addresses
+//! (`reqwest::ClientBuilder::resolve_to_addrs`), and disable redirects so a
+//! public endpoint can't bounce the request somewhere internal.
 //!
-//! Usage: call [`validate_outbound_url`] before constructing the request.
+//! Usage: call [`validate_outbound_url`] (or [`resolve_outbound_url`] to pin)
+//! before constructing the request.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+/// A URL that passed the SSRF checks, plus the exact addresses that were
+/// checked. Pin the HTTP client to `addrs` for `host` so the connection
+/// can't land anywhere else.
+#[derive(Debug, Clone)]
+pub struct CheckedTarget {
+    /// Host exactly as it appears in the URL (IPv6 literals keep brackets).
+    pub host: String,
+    /// Every address the host resolved to; all passed the public-IP check.
+    pub addrs: Vec<SocketAddr>,
+}
 
 /// Validate that `url_str` is safe to send an outbound HTTPS request to.
 ///
@@ -22,6 +37,12 @@ use std::net::IpAddr;
 /// - loopback, private (RFC1918), link-local, CGNAT, ULA, multicast,
 ///   reserved, unspecified, and IPv4-mapped-private addresses are refused
 pub async fn validate_outbound_url(url_str: &str) -> Result<(), String> {
+    resolve_outbound_url(url_str).await.map(|_| ())
+}
+
+/// Same checks as [`validate_outbound_url`], returning the checked addresses
+/// so the caller can pin its connection to them.
+pub async fn resolve_outbound_url(url_str: &str) -> Result<CheckedTarget, String> {
     let url = url::Url::parse(url_str).map_err(|e| format!("invalid URL: {e}"))?;
     if url.scheme() != "https" {
         return Err(format!(
@@ -32,24 +53,32 @@ pub async fn validate_outbound_url(url_str: &str) -> Result<(), String> {
     let host = url
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return ensure_public(ip);
-    }
-
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS lookup {host}: {e}"))?;
-    let mut any = false;
-    for sa in addrs {
-        ensure_public(sa.ip())?;
-        any = true;
+
+    // `host_str` keeps the brackets on IPv6 literals.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        ensure_public(ip)?;
+        return Ok(CheckedTarget {
+            host: host.to_string(),
+            addrs: vec![SocketAddr::new(ip, port)],
+        });
     }
-    if !any {
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS lookup {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
         return Err(format!("{host} did not resolve"));
     }
-    Ok(())
+    for sa in &addrs {
+        ensure_public(sa.ip())?;
+    }
+    Ok(CheckedTarget {
+        host: host.to_string(),
+        addrs,
+    })
 }
 
 /// True if `ip` is a globally routable address (the inverse of the
@@ -287,6 +316,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not a public"));
+    }
+
+    #[tokio::test]
+    async fn rejects_bracketed_v6_loopback() {
+        let err = resolve_outbound_url("https://[::1]:8443/")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a public"));
+    }
+
+    #[tokio::test]
+    async fn literal_ip_target_is_pinned_to_itself() {
+        let t = resolve_outbound_url("https://1.1.1.1/").await.unwrap();
+        assert_eq!(t.host, "1.1.1.1");
+        assert_eq!(t.addrs, vec!["1.1.1.1:443".parse().unwrap()]);
     }
 
     #[tokio::test]
