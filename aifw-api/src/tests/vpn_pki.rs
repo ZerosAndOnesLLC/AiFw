@@ -68,11 +68,21 @@ async fn test_ca_generate_honors_key_type() {
     let (server, _) = test_app().await;
     let token = create_user_and_login(&server).await;
 
-    // Default (no key_type) stays ECDSA P-256.
+    // Default (no key_type) is ECDSA P-384 for newly created CAs.
     let resp = server
         .post("/api/v1/ca")
         .authorization_bearer(&token)
         .json(&json!({}))
+        .await;
+    resp.assert_status(StatusCode::CREATED);
+    let body: Value = resp.json();
+    assert_eq!(body["algorithm"], "ECDSA P-384");
+
+    // P-256 stays selectable.
+    let resp = server
+        .post("/api/v1/ca")
+        .authorization_bearer(&token)
+        .json(&json!({ "key_type": "ec256" }))
         .await;
     resp.assert_status(StatusCode::CREATED);
     let body: Value = resp.json();
@@ -128,7 +138,7 @@ async fn test_issue_cert_honors_key_type() {
 
     // RSA-2048 leaf under the EC CA. PKCS#8 PEM headers are identical
     // across algorithms, so tell them apart by encoded key size — an
-    // RSA-2048 private key is several times larger than a P-256 key.
+    // RSA-2048 private key is several times larger than a P-384 key.
     let resp = server
         .post("/api/v1/ca/certs")
         .authorization_bearer(&token)
@@ -160,6 +170,102 @@ async fn test_issue_cert_honors_key_type() {
         }))
         .await;
     resp.assert_status(StatusCode::BAD_REQUEST);
+}
+
+/// Validity bounds for new CAs (5 years) and issued certificates
+/// (397 days), and the P-384 default carried into the certificates.
+#[tokio::test]
+async fn test_ca_validity_bounds_and_p384_default() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+
+    // A root longer than five years, or of zero days, is refused.
+    for days in [0, 1826, 3650] {
+        let resp = server
+            .post("/api/v1/ca")
+            .authorization_bearer(&token)
+            .json(&json!({ "validity_days": days }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    // The default root lasts five years and is ECDSA P-384 with SHA-384.
+    let resp = server
+        .post("/api/v1/ca")
+        .authorization_bearer(&token)
+        .json(&json!({}))
+        .await;
+    resp.assert_status(StatusCode::CREATED);
+    let resp = server
+        .get("/api/v1/ca/cert.pem")
+        .authorization_bearer(&token)
+        .await;
+    resp.assert_status_ok();
+    let ca_pem = resp.text();
+    let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).unwrap();
+    let ca = pem.parse_x509().unwrap();
+    let life = ca.validity().not_after.timestamp() - ca.validity().not_before.timestamp();
+    assert_eq!(life / 86_400, 1825);
+    assert_eq!(
+        ca.signature_algorithm.algorithm,
+        x509_parser::oid_registry::OID_SIG_ECDSA_WITH_SHA384
+    );
+    assert_eq!(
+        ca.public_key()
+            .algorithm
+            .parameters
+            .as_ref()
+            .unwrap()
+            .as_oid()
+            .unwrap(),
+        x509_parser::oid_registry::OID_NIST_EC_P384
+    );
+
+    // Leaves: over 397 days is refused, 397 is the ceiling, 365 the default.
+    let issue = |days: Option<u32>| {
+        let mut body = json!({ "cert_type": "server", "common_name": "leaf.example.com" });
+        if let Some(d) = days {
+            body["validity_days"] = json!(d);
+        }
+        body
+    };
+    for days in [0, 398, 825] {
+        let resp = server
+            .post("/api/v1/ca/certs")
+            .authorization_bearer(&token)
+            .json(&issue(Some(days)))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+    }
+    for (days, expect) in [(Some(397), 397), (None, 365)] {
+        let resp = server
+            .post("/api/v1/ca/certs")
+            .authorization_bearer(&token)
+            .json(&issue(days))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let body: Value = resp.json();
+        let leaf_pem = body["certificate_pem"].as_str().unwrap();
+        let (_, pem) = x509_parser::pem::parse_x509_pem(leaf_pem.as_bytes()).unwrap();
+        let leaf = pem.parse_x509().unwrap();
+        let life = leaf.validity().not_after.timestamp() - leaf.validity().not_before.timestamp();
+        assert_eq!(life / 86_400, expect);
+        // Signed by the P-384 root, on a P-384 key of its own.
+        assert_eq!(
+            leaf.signature_algorithm.algorithm,
+            x509_parser::oid_registry::OID_SIG_ECDSA_WITH_SHA384
+        );
+        assert_eq!(
+            leaf.public_key()
+                .algorithm
+                .parameters
+                .as_ref()
+                .unwrap()
+                .as_oid()
+                .unwrap(),
+            x509_parser::oid_registry::OID_NIST_EC_P384
+        );
+    }
 }
 
 #[tokio::test]

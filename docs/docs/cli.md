@@ -256,7 +256,7 @@ aifw vpn ipsec status
 |---|---|
 | `aifw acme account\|certs\|dns-providers\|test-provider\|targets` | Let's Encrypt |
 | `aifw ddns records\|update\|config` | Dynamic DNS |
-| `aifw ca show\|init\|pem\|crl\|certs issue\|pem\|key\|revoke` | Internal CA; `issue --out-dir` writes the cert and a 0600 key |
+| `aifw ca show\|init\|pem\|crl\|certs issue\|pem\|key\|revoke` | Internal CA; `issue --out-dir` writes the cert and a 0600 key. New keys default to ECDSA P-384 (`--key-type ec`; also `ec256`, `rsa2048`, `rsa3072`, `rsa4096`); `init --validity-days` is 1–1825 (default 1825, 5 years), `issue --validity-days` 1–397 (default 365) |
 
 ### Users and access
 

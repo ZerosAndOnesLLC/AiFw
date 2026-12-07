@@ -392,9 +392,10 @@ pub enum CaCmd {
         common_name: Option<String>,
         #[arg(long)]
         organization: Option<String>,
+        /// 1-1825 (default 1825, five years)
         #[arg(long)]
         validity_days: Option<u32>,
-        /// ec (default), rsa2048, rsa4096
+        /// ec (P-384, default), ec256, rsa2048, rsa3072, rsa4096
         #[arg(long)]
         key_type: Option<String>,
         #[arg(short, long)]
@@ -428,8 +429,10 @@ pub enum CaCertCmd {
         common_name: String,
         #[arg(long)]
         sans: Option<String>,
+        /// 1-397 (default 365)
         #[arg(long)]
         validity_days: Option<u32>,
+        /// ec (P-384, default), ec256, rsa2048, rsa3072, rsa4096
         #[arg(long)]
         key_type: Option<String>,
         /// Directory for the cert/key files (default: print JSON)
