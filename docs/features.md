@@ -170,8 +170,8 @@ See the [reverse proxy guide]({{ '/docs/reverse-proxy/' | relative_url }}) for s
 
 ## Certificate Authority
 
-- Built-in CA generation
-- Certificate issuance with subject, SANs, validity
+- Built-in CA generation — a new root defaults to ECDSA P-384 (`key_type` `ec`; `ec256`, `rsa2048`, `rsa3072`, `rsa4096` selectable) and is valid for at most 5 years (default 1825 days). Rotate it before it expires: generating a new CA replaces the old one and invalidates its certificates, so trust the new root on clients and re-issue. An existing CA keeps its key and dates.
+- Certificate issuance with subject, SANs, validity — issued certificates default to ECDSA P-384 and 365 days, at most 397 (the CA/Browser Forum ceiling browsers enforce)
 - PEM export (cert + key)
 - Certificate revocation with CRL
 - PKCS#12 bundle generation

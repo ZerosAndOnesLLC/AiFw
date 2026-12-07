@@ -48,7 +48,7 @@ pub struct GenerateCaRequest {
     pub common_name: Option<String>,
     pub organization: Option<String>,
     pub validity_days: Option<u32>,
-    pub key_type: Option<String>, // "ec" | "rsa2048" | "rsa4096"
+    pub key_type: Option<String>, // "ec" (P-384) | "ec256" | "rsa2048" | "rsa3072" | "rsa4096"
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +57,7 @@ pub struct IssueCertRequest {
     pub common_name: String,
     pub sans: Option<Vec<String>>, // DNS names and/or IPs
     pub validity_days: Option<u32>,
-    pub key_type: Option<String>, // "ec" | "rsa2048" | "rsa4096"
+    pub key_type: Option<String>, // "ec" (P-384) | "ec256" | "rsa2048" | "rsa3072" | "rsa4096"
 }
 
 #[derive(Debug, Serialize)]
@@ -267,20 +267,52 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+/// Default and longest validity of a newly generated CA root: 5 years.
+/// A root is replaced (regenerated and re-trusted on clients) before it
+/// expires; a shorter life bounds how long one key is trusted.
+const CA_DEFAULT_VALIDITY_DAYS: u32 = 5 * 365;
+const CA_MAX_VALIDITY_DAYS: u32 = CA_DEFAULT_VALIDITY_DAYS;
+/// Default and longest validity of an issued (leaf) certificate. 397 days
+/// is the CA/Browser Forum ceiling that browsers enforce for TLS server
+/// certificates.
+const LEAF_DEFAULT_VALIDITY_DAYS: u32 = 365;
+const LEAF_MAX_VALIDITY_DAYS: u32 = 397;
+
+/// Check a requested validity against `1..=max`, defaulting when absent.
+fn validity_days(
+    requested: Option<u32>,
+    default: u32,
+    max: u32,
+    what: &str,
+) -> Result<u32, StatusCode> {
+    let days = requested.unwrap_or(default);
+    if days == 0 || days > max {
+        tracing::warn!(days, max, "ca: {what} validity_days out of range");
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(days)
+}
+
 /// Key type requested for CA / issued-cert key generation (#489).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaKeyType {
-    Ec,
+    EcP256,
+    EcP384,
     Rsa2048,
+    Rsa3072,
     Rsa4096,
 }
 
 impl CaKeyType {
-    /// Parse the request field. `None` keeps the historical default (EC).
+    /// Parse the request field. `None` and `ec` pick ECDSA P-384, the
+    /// default for keys created from now on (P-256 before); P-256 stays
+    /// available as `ec256` / `p256`.
     fn parse(s: Option<&str>) -> Option<Self> {
         match s.map(|v| v.to_ascii_lowercase()).as_deref() {
-            None | Some("ec") => Some(Self::Ec),
+            None | Some("ec" | "ec384" | "p384") => Some(Self::EcP384),
+            Some("ec256" | "p256") => Some(Self::EcP256),
             Some("rsa2048") => Some(Self::Rsa2048),
+            Some("rsa3072") => Some(Self::Rsa3072),
             Some("rsa4096") => Some(Self::Rsa4096),
             Some(_) => None,
         }
@@ -289,21 +321,22 @@ impl CaKeyType {
     /// Human-readable algorithm label stored in ca_root / shown in CaInfo.
     fn label(self) -> &'static str {
         match self {
-            Self::Ec => "ECDSA P-256",
+            Self::EcP256 => "ECDSA P-256",
+            Self::EcP384 => "ECDSA P-384",
             Self::Rsa2048 => "RSA-2048",
+            Self::Rsa3072 => "RSA-3072",
             Self::Rsa4096 => "RSA-4096",
         }
     }
 
     fn generate(self) -> Result<KeyPair, rcgen::Error> {
+        let rsa = |size| KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, size);
         match self {
-            Self::Ec => KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
-            Self::Rsa2048 => {
-                KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
-            }
-            Self::Rsa4096 => {
-                KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096)
-            }
+            Self::EcP256 => KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256),
+            Self::EcP384 => KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384),
+            Self::Rsa2048 => rsa(rcgen::RsaKeySize::_2048),
+            Self::Rsa3072 => rsa(rcgen::RsaKeySize::_3072),
+            Self::Rsa4096 => rsa(rcgen::RsaKeySize::_4096),
         }
     }
 }
@@ -315,7 +348,7 @@ async fn generate_key_for_type(key_type: Option<&str>) -> Result<(KeyPair, CaKey
     let Some(kt) = CaKeyType::parse(key_type) else {
         tracing::warn!(
             key_type = key_type.unwrap_or_default(),
-            "ca: unsupported key_type requested (expected ec | rsa2048 | rsa4096)"
+            "ca: unsupported key_type requested (expected ec | ec256 | rsa2048 | rsa3072 | rsa4096)"
         );
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -380,7 +413,12 @@ pub async fn generate_ca(
 ) -> Result<(StatusCode, Json<CaInfo>), StatusCode> {
     let cn = req.common_name.as_deref().unwrap_or("AiFw Root CA");
     let org = req.organization.as_deref().unwrap_or("AiFw");
-    let days = req.validity_days.unwrap_or(3650);
+    let days = validity_days(
+        req.validity_days,
+        CA_DEFAULT_VALIDITY_DAYS,
+        CA_MAX_VALIDITY_DAYS,
+        "CA",
+    )?;
     let serial = next_serial();
 
     let (key_pair, key_type) = generate_key_for_type(req.key_type.as_deref()).await?;
@@ -483,7 +521,12 @@ pub async fn issue_cert(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let days = req.validity_days.unwrap_or(365);
+    let days = validity_days(
+        req.validity_days,
+        LEAF_DEFAULT_VALIDITY_DAYS,
+        LEAF_MAX_VALIDITY_DAYS,
+        "certificate",
+    )?;
     let serial = next_serial();
     let id = Uuid::new_v4().to_string();
 

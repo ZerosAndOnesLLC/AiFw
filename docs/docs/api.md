@@ -386,10 +386,10 @@ Sensible defaults are applied when omitted; check the relevant subsystem doc for
 | `GET`,&nbsp;`POST` | `/api/v1/acme/dns-providers` | DNS-01 providers |
 | `PUT`,&nbsp;`DELETE` | `/api/v1/acme/dns-providers/{id}` | Manage one DNS provider |
 | `POST` | `/api/v1/acme/dns-providers/{id}/test` | Verify provider credentials |
-| `GET`,&nbsp;`POST` | `/api/v1/ca` | View / generate the local CA |
+| `GET`,&nbsp;`POST` | `/api/v1/ca` | View / generate the local CA (`key_type` default `ec` = P-384; `validity_days` 1–1825, default 1825) |
 | `GET` | `/api/v1/ca/cert.pem` | Download CA cert |
 | `GET` | `/api/v1/ca/crl` | Download CRL |
-| `GET`,&nbsp;`POST` | `/api/v1/ca/certs` | List / issue local certs |
+| `GET`,&nbsp;`POST` | `/api/v1/ca/certs` | List / issue local certs (`key_type` default P-384; `validity_days` 1–397, default 365) |
 | `GET`,&nbsp;`DELETE` | `/api/v1/ca/certs/{id}` | Manage one cert |
 | `GET` | `/api/v1/ca/certs/{id}/cert.pem` | Download cert PEM |
 | `GET` | `/api/v1/ca/certs/{id}/key.pem` | Download key PEM |

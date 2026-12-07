@@ -70,6 +70,8 @@ axum-test = "21"
 aifw-cli = { path = "../aifw-cli" }
 toml = "1"
 async-trait = { workspace = true }
+# CA tests read the issued certificates (already in the tree through rcgen).
+x509-parser = "0.18"
 
 [lints]
 workspace = true

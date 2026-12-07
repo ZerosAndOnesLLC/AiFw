@@ -87,7 +87,9 @@ pub(super) fn generate_tls_cert() -> Result<(), String> {
     std::fs::create_dir_all("/usr/local/etc/aifw/tls")
         .map_err(|e| format!("failed to create tls dir: {e}"))?;
 
-    // Generate using openssl CLI (available on FreeBSD base)
+    // Generate using openssl CLI (available on FreeBSD base). P-384, and
+    // 397 days — the CA/Browser Forum ceiling, matching the certificate
+    // aifw-api generates itself when none exists.
     let status = std::process::Command::new("openssl")
         .args([
             "req",
@@ -95,13 +97,13 @@ pub(super) fn generate_tls_cert() -> Result<(), String> {
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "ec_paramgen_curve:secp384r1",
             "-keyout",
             key_path,
             "-out",
             cert_path,
             "-days",
-            "3650",
+            "397",
             "-nodes",
             "-subj",
             "/CN=AiFw Firewall/O=AiFw",

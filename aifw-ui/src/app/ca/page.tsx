@@ -92,7 +92,7 @@ export default function CaPage() {
   // CA generation form
   const [genCn, setGenCn] = useState("AiFw Root CA");
   const [genOrg, setGenOrg] = useState("AiFw");
-  const [genDays, setGenDays] = useState(3650);
+  const [genDays, setGenDays] = useState(1825);
   const [generating, setGenerating] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
 
@@ -309,8 +309,9 @@ export default function CaPage() {
               </div>
               <div>
                 <label className="block text-xs text-[var(--text-muted)] mb-1">Validity (days)</label>
-                <input type="number" value={genDays} onChange={(e) => setGenDays(Number(e.target.value))}
+                <input type="number" min={1} max={1825} value={genDays} onChange={(e) => setGenDays(Number(e.target.value))}
                   className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-md text-sm text-white focus:outline-none focus:border-blue-500" />
+                <p className="text-[10px] text-[var(--text-muted)] mt-1">Up to 1825 (5 years); ECDSA P-384 key</p>
               </div>
             </div>
             <button onClick={generateCa} disabled={generating}
@@ -425,8 +426,9 @@ export default function CaPage() {
                 </div>
                 <div>
                   <label className="block text-xs text-[var(--text-muted)] mb-1">Validity (days)</label>
-                  <input type="number" value={issueDays} onChange={(e) => setIssueDays(Number(e.target.value))}
+                  <input type="number" min={1} max={397} value={issueDays} onChange={(e) => setIssueDays(Number(e.target.value))}
                     className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-md text-sm text-white focus:outline-none focus:border-blue-500" />
+                  <p className="text-[10px] text-[var(--text-muted)] mt-1">Up to 397</p>
                 </div>
               </div>
 
