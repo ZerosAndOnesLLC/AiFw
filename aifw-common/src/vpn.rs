@@ -283,6 +283,27 @@ impl WgPeer {
         Ok(peer)
     }
 
+    /// Generate a fresh preshared key for this peer, replacing any existing
+    /// one. Fails if the OS CSPRNG is unavailable.
+    pub fn generate_preshared_key(&mut self) -> crate::Result<()> {
+        self.preshared_key = Some(generate_wg_psk()?);
+        Ok(())
+    }
+
+    /// Validate the peer's key material: a public key is required and a
+    /// preshared key, when set, must be 32 base64-encoded bytes.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.public_key.is_empty() {
+            return Err(crate::AifwError::Validation(
+                "peer public key required".to_string(),
+            ));
+        }
+        if let Some(ref psk) = self.preshared_key {
+            validate_wg_psk(psk)?;
+        }
+        Ok(())
+    }
+
     /// Generate a WireGuard client .conf file for this peer.
     /// `tunnel` is the server-side tunnel this peer belongs to.
     /// `server_endpoint` is the firewall's public IP or hostname.
@@ -731,6 +752,17 @@ pub fn generate_wg_psk() -> crate::Result<String> {
     getrandom::fill(&mut bytes)
         .map_err(|e| crate::AifwError::Crypto(format!("OS CSPRNG unavailable: {e}")))?;
     Ok(base64_encode(&bytes))
+}
+
+/// Check that a WireGuard preshared key is base64 decoding to exactly 32
+/// bytes (the format `wg genpsk` emits and `wg set … preshared-key` reads).
+pub fn validate_wg_psk(psk: &str) -> crate::Result<()> {
+    match base64_decode(psk.trim()) {
+        Some(b) if b.len() == 32 => Ok(()),
+        _ => Err(crate::AifwError::Validation(
+            "preshared key must be base64 encoding 32 bytes (wg genpsk format)".to_string(),
+        )),
+    }
 }
 
 fn base64_encode(data: &[u8]) -> String {

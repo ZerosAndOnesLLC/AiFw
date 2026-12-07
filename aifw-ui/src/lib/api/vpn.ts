@@ -167,7 +167,8 @@ export interface WgTunnelRequest {
   split_routes?: string;
 }
 
-/// Create body for a WireGuard peer.
+/// Create body for a WireGuard peer. `preshared_key` omitted = the API
+/// generates one; "" = no PSK; a value = that key (#756).
 export interface WgPeerRequest {
   name: string | null;
   auto_generate_key: boolean;
@@ -176,6 +177,17 @@ export interface WgPeerRequest {
   keepalive: number | null;
   public_key?: string;
   preshared_key?: string;
+}
+
+/// Partial update body for a WireGuard peer (omitted fields keep their
+/// stored values). `generate_preshared_key` replaces the PSK with a fresh one.
+export interface WgPeerUpdateRequest {
+  name?: string;
+  endpoint?: string;
+  allowed_ips?: string;
+  keepalive?: number;
+  preshared_key?: string;
+  generate_preshared_key?: boolean;
 }
 
 /// Create/update body for an IPsec tunnel. Optional fields keep
@@ -245,9 +257,14 @@ export const defaultWgForm: WgFormState = {
   split_routes: "",
 };
 
+/// Preshared key choice in the add-peer form: generate on the firewall
+/// (default), paste one, or none.
+export type PskMode = "generate" | "custom" | "none";
+
 export interface PeerFormState {
   name: string;
   public_key: string;
+  psk_mode: PskMode;
   preshared_key: string;
   auto_generate_key: boolean;
   endpoint: string;
@@ -258,6 +275,7 @@ export interface PeerFormState {
 export const defaultPeerForm: PeerFormState = {
   name: "",
   public_key: "",
+  psk_mode: "generate",
   preshared_key: "",
   auto_generate_key: true,
   endpoint: "",
@@ -349,6 +367,15 @@ export async function listWgPeers(tunnelId: string): Promise<WgPeer[]> {
 
 export async function createWgPeer(tunnelId: string, body: WgPeerRequest): Promise<void> {
   await api.post(`/api/v1/vpn/wg/${tunnelId}/peers`, body);
+}
+
+export async function updateWgPeer(
+  tunnelId: string,
+  peerId: string,
+  body: WgPeerUpdateRequest,
+): Promise<WgPeer> {
+  const res = await api.put<{ data: WgPeer }>(`/api/v1/vpn/wg/${tunnelId}/peers/${peerId}`, body);
+  return res.data;
 }
 
 export async function deleteWgPeer(tunnelId: string, peerId: string): Promise<void> {

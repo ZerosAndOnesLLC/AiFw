@@ -79,7 +79,7 @@ High-performance firewall for FreeBSD built in Rust on top of pf. Optional AI-as
 - **Connection tracking** — real-time state table monitoring, top talkers, protocol breakdown
 - **Rate limiting & traffic shaping** — HFSC/PriQ queues, per-IP overload tables, SYN flood protection (CoDel via dummynet FQ-CoDel in development, #532)
 - **AI-assisted alert triage** *(optional)* — an LLM provider you configure reviews critical/high IDS alerts and classifies them (Threats page); off unless a provider is set. Behavioural ML detectors (`aifw-ai`) exist only as unwired prototypes — see the note above.
-- **VPN integration** — WireGuard tunnels + peers, and IKEv2 site-to-site IPsec (tunnel mode, PSK or X.509 auth, NAT-T, opt-in post-quantum ML-KEM hybrid key exchange with strongSwan 6 peers) powered by strongSwan
+- **VPN integration** — WireGuard tunnels + peers (a preshared key is generated for every new peer as post-quantum protection), and IKEv2 site-to-site IPsec (tunnel mode, PSK or X.509 auth, NAT-T, opt-in post-quantum ML-KEM hybrid key exchange with strongSwan 6 peers) powered by strongSwan
 - **Geo-IP filtering** — country blocks (inbound/outbound) and allow-lists from GeoLite2, enforced on the WAN ahead of the firewall rules, with blocked-traffic counters
 - **TLS inspection** — JA3/JA3S fingerprinting, SNI filtering, cert validation, version enforcement
 - **Plugins** — built-in Threat Intel Feeds (Spamhaus/abuse.ch/DShield blocklists into pf) and Notifier (ntfy/Discord/Slack/Telegram/webhook alerts); native Rust plugin API with event hooks, typed settings and a sandboxed pf context ([guide](docs/plugins.md))

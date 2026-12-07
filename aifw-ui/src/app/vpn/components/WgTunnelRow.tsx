@@ -28,6 +28,7 @@ interface WgTunnelRowProps {
   onAutoAssignIp: () => void;
   onShowConfig: (peer: WgPeer) => void;
   onDeletePeer: (peerId: string) => void;
+  onGeneratePsk: (peer: WgPeer) => void;
 }
 
 /* ────────────────────────── Tunnel card + peers panel ────────────────────────── */
@@ -52,6 +53,7 @@ export function WgTunnelRow({
   onAutoAssignIp,
   onShowConfig,
   onDeletePeer,
+  onGeneratePsk,
 }: WgTunnelRowProps) {
   return (
     <div>
@@ -154,6 +156,7 @@ export function WgTunnelRow({
             vpnStatus={vpnStatus}
             onShowConfig={onShowConfig}
             onDeletePeer={onDeletePeer}
+            onGeneratePsk={onGeneratePsk}
           />
         </div>
       )}

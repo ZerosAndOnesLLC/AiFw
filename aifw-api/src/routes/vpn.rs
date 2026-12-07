@@ -229,6 +229,8 @@ pub async fn next_wg_peer_ip(
 pub struct CreateWgPeerRequest {
     pub name: Option<String>,
     pub public_key: Option<String>,
+    /// Omitted: a preshared key is generated (#756 — the PSK is WireGuard's
+    /// post-quantum hedge). `""`: no PSK. A value: that key (base64, 32 bytes).
     pub preshared_key: Option<String>,
     pub auto_generate_key: Option<bool>,
     pub endpoint: Option<String>,
@@ -242,7 +244,32 @@ pub struct UpdateWgPeerRequest {
     pub endpoint: Option<String>,
     pub allowed_ips: Option<String>,
     pub keepalive: Option<u16>,
+    /// Omitted: keep. `""`: remove. A value: replace.
     pub preshared_key: Option<String>,
+    /// Replace the preshared key with a freshly generated one (#756).
+    /// Can't be combined with `preshared_key`.
+    #[serde(default)]
+    pub generate_preshared_key: bool,
+}
+
+/// Peer-handler error: status plus a `{"message"}` body so the UI / CLI can
+/// say why a key was refused.
+type PeerErr = (StatusCode, Json<MessageResponse>);
+
+fn peer_err(code: StatusCode, message: impl Into<String>) -> PeerErr {
+    (
+        code,
+        Json(MessageResponse {
+            message: message.into(),
+        }),
+    )
+}
+
+fn parse_allowed_ips(s: &str) -> Result<Vec<Address>, PeerErr> {
+    s.split(',')
+        .map(|s| Address::parse(s.trim()))
+        .collect::<aifw_common::Result<Vec<_>>>()
+        .map_err(engine_error_body)
 }
 
 pub async fn list_wg_peers(
@@ -262,43 +289,48 @@ pub async fn create_wg_peer(
     State(state): State<AppState>,
     Path(tunnel_id): Path<String>,
     Json(req): Json<CreateWgPeerRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<WgPeer>>), StatusCode> {
-    let tid = Uuid::parse_str(&tunnel_id).map_err(|_| bad_request())?;
+) -> Result<(StatusCode, Json<ApiResponse<WgPeer>>), PeerErr> {
+    let tid = Uuid::parse_str(&tunnel_id)
+        .map_err(|_| peer_err(StatusCode::BAD_REQUEST, "invalid tunnel id"))?;
     // Auto-assign IP if allowed_ips is empty or "auto"
     let ips_str = if req.allowed_ips.trim().is_empty() || req.allowed_ips.trim() == "auto" {
         state
             .vpn_engine
             .next_peer_ip(tid)
             .await
-            .map_err(|_| bad_request())?
+            .map_err(engine_error_body)?
     } else {
         req.allowed_ips.clone()
     };
-    let allowed_ips: Vec<Address> = ips_str
-        .split(',')
-        .map(|s| Address::parse(s.trim()))
-        .collect::<aifw_common::Result<Vec<_>>>()
-        .map_err(|_| bad_request())?;
+    let allowed_ips = parse_allowed_ips(&ips_str)?;
 
     let auto_gen = req.auto_generate_key.unwrap_or(false);
     let mut peer = if auto_gen {
-        WgPeer::new_with_generated_key(tid, req.name.unwrap_or_default()).map_err(|_| internal())?
+        WgPeer::new_with_generated_key(tid, req.name.unwrap_or_default())
+            .map_err(engine_error_body)?
     } else {
         let pk = req.public_key.unwrap_or_default();
         if pk.is_empty() {
-            return Err(bad_request());
+            return Err(peer_err(
+                StatusCode::BAD_REQUEST,
+                "public_key is required unless auto_generate_key is set",
+            ));
         }
         WgPeer::new(tid, req.name.unwrap_or_default(), pk)
     };
     peer.allowed_ips = allowed_ips;
     peer.endpoint = req.endpoint;
     peer.persistent_keepalive = req.keepalive;
-    peer.preshared_key = req.preshared_key;
+    match req.preshared_key {
+        None => peer.generate_preshared_key().map_err(engine_error_body)?,
+        Some(psk) if psk.trim().is_empty() => peer.preshared_key = None,
+        Some(psk) => peer.preshared_key = Some(psk.trim().to_string()),
+    }
     let peer = state
         .vpn_engine
         .add_wg_peer(peer)
         .await
-        .map_err(|_| bad_request())?;
+        .map_err(engine_error_body)?;
     Ok((StatusCode::CREATED, Json(ApiResponse { data: peer })))
 }
 
@@ -306,13 +338,20 @@ pub async fn update_wg_peer(
     State(state): State<AppState>,
     Path((_tid, pid)): Path<(String, String)>,
     Json(req): Json<UpdateWgPeerRequest>,
-) -> Result<Json<ApiResponse<WgPeer>>, StatusCode> {
-    let uuid = Uuid::parse_str(&pid).map_err(|_| bad_request())?;
+) -> Result<Json<ApiResponse<WgPeer>>, PeerErr> {
+    let uuid =
+        Uuid::parse_str(&pid).map_err(|_| peer_err(StatusCode::BAD_REQUEST, "invalid peer id"))?;
+    if req.generate_preshared_key && req.preshared_key.is_some() {
+        return Err(peer_err(
+            StatusCode::BAD_REQUEST,
+            "pass either preshared_key or generate_preshared_key, not both",
+        ));
+    }
     let mut peer = state
         .vpn_engine
         .get_wg_peer(uuid)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(engine_error_body)?;
     if let Some(name) = req.name {
         peer.name = name;
     }
@@ -320,23 +359,26 @@ pub async fn update_wg_peer(
         peer.endpoint = if ep.is_empty() { None } else { Some(ep) };
     }
     if let Some(ref ips) = req.allowed_ips {
-        peer.allowed_ips = ips
-            .split(',')
-            .map(|s| Address::parse(s.trim()))
-            .collect::<aifw_common::Result<Vec<_>>>()
-            .map_err(|_| bad_request())?;
+        peer.allowed_ips = parse_allowed_ips(ips)?;
     }
     if let Some(ka) = req.keepalive {
         peer.persistent_keepalive = if ka == 0 { None } else { Some(ka) };
     }
-    if let Some(psk) = req.preshared_key {
-        peer.preshared_key = if psk.is_empty() { None } else { Some(psk) };
+    if req.generate_preshared_key {
+        peer.generate_preshared_key().map_err(engine_error_body)?;
+    } else if let Some(psk) = req.preshared_key {
+        let psk = psk.trim();
+        peer.preshared_key = if psk.is_empty() {
+            None
+        } else {
+            Some(psk.to_string())
+        };
     }
     state
         .vpn_engine
         .update_wg_peer(&peer)
         .await
-        .map_err(|_| internal())?;
+        .map_err(engine_error_body)?;
     Ok(Json(ApiResponse { data: peer }))
 }
 

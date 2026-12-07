@@ -44,6 +44,7 @@ interface WireGuardSectionProps {
   onAutoAssignIp: (tunnelId: string) => void;
   onShowConfig: (tunnelId: string, peer: WgPeer) => void;
   onDeletePeer: (tunnelId: string, peerId: string) => void;
+  onGeneratePsk: (tunnelId: string, peer: WgPeer) => void;
 }
 
 /* ═══════════════ WireGuard Section ═══════════════ */
@@ -78,6 +79,7 @@ export function WireGuardSection({
   onAutoAssignIp,
   onShowConfig,
   onDeletePeer,
+  onGeneratePsk,
 }: WireGuardSectionProps) {
   const [wgOpen, setWgOpen] = useState(true);
 
@@ -159,6 +161,7 @@ export function WireGuardSection({
                   onAutoAssignIp={() => onAutoAssignIp(tunnel.id)}
                   onShowConfig={(peer) => onShowConfig(tunnel.id, peer)}
                   onDeletePeer={(peerId) => onDeletePeer(tunnel.id, peerId)}
+                  onGeneratePsk={(peer) => onGeneratePsk(tunnel.id, peer)}
                 />
               ))}
             </div>
