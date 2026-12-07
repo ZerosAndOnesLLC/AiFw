@@ -114,7 +114,15 @@ A source has a name and a URL pointing at any standard hosts-file or domain-list
 
 ## DNSSEC
 
-DNSSEC validation is **on by default** (`dnssec: true` in `ResolverConfig`). Toggle it from the resolver config endpoint.
+Toggle validation with **DNSSEC Validation** under Services &rarr; DNS &rarr; Resolver, or `dnssec` on `PUT /api/v1/dns/resolver/config`. The setup wizard turns it **off** on new installs. An install whose config has no stored value uses the built-in default, `true`.
+
+**Validation is real from AiFw 5.119.1 (rDNS 1.20.0).** Earlier rDNS releases accepted `dnssec = true` but never checked a signature ([GHSA-wgf7-v5qj-7wmc](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wgf7-v5qj-7wmc)). If the setting is on when you upgrade, rDNS starts validating. Answers that fail validation then get `SERVFAIL` instead of being served. Before you turn it on, or if it's already on, check:
+
+- **Clock.** Signatures carry validity windows, so a badly wrong clock makes every signed answer fail. rDNS logs an error at startup when the clock can't be right. Keep rTIME pointed at servers by IP, or at least one, so time can sync before DNS works.
+- **Private zones.** A local domain under a signed public parent, such as `lan.example.com` when `example.com` is signed, fails validation unless it is served locally or forwarded to a server that answers for it.
+- **Forwarders.** Upstreams that strip DNSSEC records make answers fail validation. The defaults (`1.1.1.1`, `8.8.8.8`) pass them through.
+
+Use `rdns-control dnssec-status` on the appliance to check validation state.
 
 ## Forwarding (default on)
 
@@ -130,7 +138,7 @@ Issue #231 (commit `22c28b8`) routes `/api/v1/dns` and the OPNsense importer thr
 |---|---|---|
 | `backend` | `rdns` | Switch to `unbound` to use the legacy backend |
 | `port` | `53` | The resolver listens on this port |
-| `dnssec` | `true` | Validate DNSSEC signatures upstream |
+| `dnssec` | `true` (setup sets `false`) | Validate DNSSEC signatures. Real validation since rDNS 1.20.0; see [DNSSEC](#dnssec) |
 | `dns64` | `false` | Synthesize AAAA records for IPv4-only names (RFC 6147) so v6-only clients work through NAT64 |
 | `dns64_prefix` | `64:ff9b::/96` | /96 prefix for synthesized AAAAs — must match the NAT64 rule prefix |
 | `register_dhcp` | `true` | Auto-publish DHCP leases as A records |
