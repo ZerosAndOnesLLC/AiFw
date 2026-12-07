@@ -273,6 +273,11 @@ aifw-api --tokio-console ...   # then: tokio-console http://127.0.0.1:6669
   release tag (and optionally `freebsd_version`, #612). For a transitional
   build, cancel the run the release started (`gh run cancel <id>`) before
   dispatching the one with the older FreeBSD version.
+- **Discord announcement**: promoting a release to stable (or publishing one
+  as stable) triggers `discord-release.yml`, which posts the changes since the
+  previous stable release to Discord. Pre-releases aren't announced. The
+  webhook is the `DISCORD_RELEASE_WEBHOOK` repo secret. To re-announce a
+  release, run the workflow manually with its tag.
 
 ## Target Environment
 
