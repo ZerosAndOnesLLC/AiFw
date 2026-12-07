@@ -1,6 +1,6 @@
 {
   "name": "aifw-ui",
-  "version": "5.119.0",
+  "version": "5.119.1",
   "private": true,
   "scripts": {
     "dev": "next dev",
