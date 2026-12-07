@@ -106,6 +106,7 @@ export default function VpnPage() {
         onAutoAssignIp={vpn.handleAutoAssignIp}
         onShowConfig={vpn.handleShowConfig}
         onDeletePeer={vpn.handleDeletePeer}
+        onGeneratePsk={vpn.handleGeneratePsk}
       />
 
       {/* IPsec section */}

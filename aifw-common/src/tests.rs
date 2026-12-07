@@ -1060,6 +1060,22 @@ mod tests {
     }
 
     #[test]
+    fn test_wg_psk_validation() {
+        assert!(validate_wg_psk(&generate_wg_psk().unwrap()).is_ok());
+        // 16 bytes, not 32
+        assert!(validate_wg_psk("AAAAAAAAAAAAAAAAAAAAAA==").is_err());
+        assert!(validate_wg_psk("not base64 !!!").is_err());
+        assert!(validate_wg_psk("").is_err());
+
+        let mut p = WgPeer::new(uuid::Uuid::new_v4(), "p".into(), "PUB".into());
+        assert!(p.validate().is_ok(), "no PSK is allowed");
+        p.preshared_key = Some("garbage".into());
+        assert!(p.validate().is_err());
+        p.generate_preshared_key().unwrap();
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
     fn test_derive_wg_pubkey_rejects_malformed_input() {
         assert!(derive_wg_pubkey("not base64 !!!").is_err());
         assert!(derive_wg_pubkey("").is_err());

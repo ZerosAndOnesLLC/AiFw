@@ -227,6 +227,116 @@ async fn geoip_database_upload_counts_cidrs_and_fills_tables() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #756: new peers get a preshared key unless the caller opts out; bad
+/// keys are refused with a reason; existing peers can generate/rotate one.
+#[tokio::test]
+async fn wireguard_peer_preshared_key_defaults() {
+    let (server, _) = test_app().await;
+    let token = create_user_and_login(&server).await;
+    let resp = server
+        .post("/api/v1/vpn/wg")
+        .authorization_bearer(&token)
+        .json(&json!({"name": "wg-psk", "listen_port": 51830, "address": "10.67.0.1/24"}))
+        .await;
+    assert!(resp.status_code().is_success(), "{}", resp.text());
+    let tid = resp.json::<Value>()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let peers = format!("/api/v1/vpn/wg/{tid}/peers");
+
+    // Omitted → generated, and the client config carries it.
+    let resp = server
+        .post(&peers)
+        .authorization_bearer(&token)
+        .json(&json!({"name": "a", "auto_generate_key": true, "allowed_ips": "10.67.0.2/32"}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::CREATED, "{}", resp.text());
+    let a: Value = resp.json();
+    let psk = a["data"]["preshared_key"].as_str().unwrap().to_string();
+    assert!(aifw_common::vpn::validate_wg_psk(&psk).is_ok());
+    let aid = a["data"]["id"].as_str().unwrap().to_string();
+    let cfg = server
+        .get(&format!("{peers}/{aid}/config"))
+        .authorization_bearer(&token)
+        .await
+        .text();
+    assert!(cfg.contains(&format!("PresharedKey = {psk}")), "{cfg}");
+
+    // Externally keyed peers get one too.
+    let resp = server
+        .post(&peers)
+        .authorization_bearer(&token)
+        .json(&json!({"name": "b", "public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", "allowed_ips": "10.67.0.3/32"}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::CREATED, "{}", resp.text());
+    assert!(resp.json::<Value>()["data"]["preshared_key"].is_string());
+
+    // "" opts out.
+    let resp = server
+        .post(&peers)
+        .authorization_bearer(&token)
+        .json(&json!({"name": "c", "auto_generate_key": true, "allowed_ips": "10.67.0.4/32", "preshared_key": ""}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::CREATED, "{}", resp.text());
+    let c: Value = resp.json();
+    assert!(c["data"]["preshared_key"].is_null());
+    let cid = c["data"]["id"].as_str().unwrap().to_string();
+
+    // A malformed key is refused, with a reason.
+    let resp = server
+        .post(&peers)
+        .authorization_bearer(&token)
+        .json(&json!({"name": "d", "auto_generate_key": true, "allowed_ips": "10.67.0.5/32", "preshared_key": "nope"}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+    assert!(resp.text().contains("preshared key"), "{}", resp.text());
+
+    // Generate on an existing peer, then rotate.
+    let resp = server
+        .put(&format!("{peers}/{cid}"))
+        .authorization_bearer(&token)
+        .json(&json!({"generate_preshared_key": true}))
+        .await;
+    resp.assert_status_ok();
+    let first = resp.json::<Value>()["data"]["preshared_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = server
+        .put(&format!("{peers}/{cid}"))
+        .authorization_bearer(&token)
+        .json(&json!({"generate_preshared_key": true}))
+        .await;
+    resp.assert_status_ok();
+    let second = resp.json::<Value>()["data"]["preshared_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first, second, "rotation replaces the key");
+
+    // Both at once is ambiguous; a bad key on update is refused; "" clears.
+    let resp = server
+        .put(&format!("{peers}/{cid}"))
+        .authorization_bearer(&token)
+        .json(&json!({"generate_preshared_key": true, "preshared_key": psk}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+    let resp = server
+        .put(&format!("{peers}/{cid}"))
+        .authorization_bearer(&token)
+        .json(&json!({"preshared_key": "short"}))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+    let resp = server
+        .put(&format!("{peers}/{cid}"))
+        .authorization_bearer(&token)
+        .json(&json!({"preshared_key": ""}))
+        .await;
+    resp.assert_status_ok();
+    assert!(resp.json::<Value>()["data"]["preshared_key"].is_null());
+}
+
 #[tokio::test]
 async fn wireguard_tunnel_and_peer_round_trip() {
     let (server, _) = test_app().await;

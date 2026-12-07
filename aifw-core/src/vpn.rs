@@ -314,14 +314,10 @@ impl VpnEngine {
     // ============================================================
 
     /// Insert a peer on an existing tunnel. Fails validation when the
-    /// public key is empty, the tunnel doesn't exist, or one of the peer's
+    /// public key is empty, the preshared key is malformed, the tunnel doesn't exist, or one of the peer's
     /// allowed IPs is already assigned to another peer in the same tunnel
     pub async fn add_wg_peer(&self, peer: WgPeer) -> Result<WgPeer> {
-        if peer.public_key.is_empty() {
-            return Err(AifwError::Validation(
-                "peer public key required".to_string(),
-            ));
-        }
+        peer.validate()?;
         // Verify tunnel exists
         let _ = self.get_wg_tunnel(peer.tunnel_id).await?;
 
@@ -358,11 +354,7 @@ impl VpnEngine {
     where
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
-        if peer.public_key.is_empty() {
-            return Err(AifwError::Validation(
-                "peer public key required".to_string(),
-            ));
-        }
+        peer.validate()?;
         let allowed_ips: Vec<String> = peer.allowed_ips.iter().map(|a| a.to_string()).collect();
 
         sqlx::query(
@@ -432,8 +424,10 @@ impl VpnEngine {
         row.into_peer()
     }
 
-    /// Update a peer's settings; updating an unknown id is silently a no-op
+    /// Update a peer's settings; updating an unknown id is silently a no-op.
+    /// Re-validates the peer's key material.
     pub async fn update_wg_peer(&self, peer: &WgPeer) -> Result<()> {
+        peer.validate()?;
         let allowed_ips: Vec<String> = peer.allowed_ips.iter().map(|a| a.to_string()).collect();
         sqlx::query(
             r#"

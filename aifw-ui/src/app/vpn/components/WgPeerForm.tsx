@@ -1,7 +1,7 @@
 "use client";
 
 import type { Dispatch, SetStateAction } from "react";
-import type { PeerFormState } from "@/lib/api/vpn";
+import type { PeerFormState, PskMode } from "@/lib/api/vpn";
 import Help from "../Help";
 import { inputCls, labelCls, btnPrimary, btnCancel } from "./styles";
 
@@ -128,6 +128,51 @@ export function WgPeerForm({
           />
         </div>
       </div>
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mt-3">
+        <div>
+          <label className={labelCls}>
+            Preshared Key{" "}
+            <Help title="Preshared key" size="xs">
+              A 256-bit secret shared by this firewall
+              and the peer, mixed into every handshake.
+              WireGuard&apos;s X25519 key exchange is not
+              quantum-resistant; with a preshared key,
+              recorded traffic stays safe even if X25519
+              is broken later. <b>Generate</b> is
+              recommended — the key is included in the
+              peer&apos;s config. Site-to-site peers need
+              the same key on the other side.
+            </Help>
+          </label>
+          <select
+            value={peerForm.psk_mode}
+            onChange={(e) => setPeerForm((f) => ({ ...f, psk_mode: e.target.value as PskMode }))}
+            className={inputCls}
+          >
+            <option value="generate">Generate (recommended)</option>
+            <option value="custom">Use my own key</option>
+            <option value="none">None</option>
+          </select>
+        </div>
+        {peerForm.psk_mode === "custom" && (
+          <div className="md:col-span-2">
+            <label className={labelCls}>Key (base64, from wg genpsk)</label>
+            <input
+              type="password"
+              autoComplete="off"
+              value={peerForm.preshared_key}
+              onChange={(e) => setPeerForm((f) => ({ ...f, preshared_key: e.target.value }))}
+              placeholder="Paste preshared key"
+              className={`${inputCls} font-mono`}
+            />
+          </div>
+        )}
+      </div>
+      {peerForm.psk_mode === "none" && (
+        <p className="text-[10px] text-amber-400 mt-2">
+          Without a preshared key this peer&apos;s traffic relies on X25519 alone, which is not quantum-resistant.
+        </p>
+      )}
       {peerForm.auto_generate_key && (
         <p className="text-[10px] text-green-400 mt-2">
           A keypair will be generated automatically. After creating the peer, click the Config button to get a ready-to-use .conf file.
@@ -136,7 +181,12 @@ export function WgPeerForm({
       <div className="flex gap-2 mt-3">
         <button
           onClick={onSubmit}
-          disabled={peerSubmitting || (!peerForm.auto_generate_key && !peerForm.public_key.trim()) || !peerForm.allowed_ips.trim()}
+          disabled={
+            peerSubmitting ||
+            (!peerForm.auto_generate_key && !peerForm.public_key.trim()) ||
+            !peerForm.allowed_ips.trim() ||
+            (peerForm.psk_mode === "custom" && !peerForm.preshared_key.trim())
+          }
           className={btnPrimary}
         >
           {peerSubmitting ? "Adding..." : "Add Peer"}

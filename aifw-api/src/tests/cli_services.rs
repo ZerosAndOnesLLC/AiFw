@@ -97,6 +97,78 @@ async fn wireguard_tunnels_and_peers() {
         .await
         .code(2);
 
+    // #756: the generated key shows in the PSK column (never the key
+    // itself) and lands in the config; --no-psk, --psk-stdin, rotate, clear.
+    assert!(text.contains("PresharedKey = "), "{text}");
+    let row = peers.out.lines().find(|l| l.contains("laptop")).unwrap();
+    assert!(row.contains("yes"), "{}", peers.out);
+    let np = cli
+        .run(&[
+            "vpn",
+            "wg",
+            "peers",
+            "add",
+            &tid,
+            "--name",
+            "nopsk",
+            "--generate-key",
+            "--no-psk",
+            "-o",
+            "json",
+        ])
+        .await;
+    np.ok();
+    assert!(np.json()["data"]["preshared_key"].is_null());
+    let npid = np.json()["data"]["id"].as_str().unwrap().to_string();
+    let key = aifw_common::vpn::generate_wg_psk().unwrap();
+    let sp = cli
+        .run_stdin(
+            &[
+                "vpn",
+                "wg",
+                "peers",
+                "add",
+                &tid,
+                "--name",
+                "mine",
+                "--generate-key",
+                "--psk-stdin",
+                "-o",
+                "json",
+            ],
+            &format!("{key}\n"),
+        )
+        .await;
+    sp.ok();
+    assert_eq!(sp.json()["data"]["preshared_key"], key.as_str());
+    cli.run(&["vpn", "wg", "peers", "edit", &tid, &npid, "--generate-psk"])
+        .await
+        .ok();
+    let listed = cli.run(&["vpn", "wg", "peers", "list", &tid]).await;
+    let row = listed.out.lines().find(|l| l.contains("nopsk")).unwrap();
+    assert!(row.contains("yes"), "{}", listed.out);
+    assert!(!listed.out.contains(&key), "PSK never printed in lists");
+    cli.run(&["vpn", "wg", "peers", "edit", &tid, &npid, "--clear-psk"])
+        .await
+        .ok();
+    cli.run(&[
+        "vpn",
+        "wg",
+        "peers",
+        "edit",
+        &tid,
+        &npid,
+        "--generate-psk",
+        "--clear-psk",
+    ])
+    .await
+    .code(2);
+    for id in [&npid, sp.json()["data"]["id"].as_str().unwrap()] {
+        cli.run(&["vpn", "wg", "peers", "rm", &tid, id, "--yes"])
+            .await
+            .ok();
+    }
+
     // Legacy spelling still works.
     cli.run(&[
         "vpn",

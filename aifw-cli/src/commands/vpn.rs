@@ -180,6 +180,13 @@ pub enum PeerCmd {
         allowed_ips: String,
         #[arg(long)]
         keepalive: Option<u16>,
+        /// Read the preshared key from stdin instead of generating one
+        #[arg(long, conflicts_with = "no_psk")]
+        psk_stdin: bool,
+        /// Don't set a preshared key (by default one is generated; it is
+        /// WireGuard's post-quantum hedge)
+        #[arg(long)]
+        no_psk: bool,
     },
     /// Change a peer
     Edit {
@@ -193,6 +200,15 @@ pub enum PeerCmd {
         allowed_ips: Option<String>,
         #[arg(long)]
         keepalive: Option<u16>,
+        /// Replace the preshared key with a newly generated one
+        #[arg(long, conflicts_with_all = ["psk_stdin", "clear_psk"])]
+        generate_psk: bool,
+        /// Read a new preshared key from stdin
+        #[arg(long, conflicts_with = "clear_psk")]
+        psk_stdin: bool,
+        /// Remove the preshared key
+        #[arg(long)]
+        clear_psk: bool,
     },
     /// Delete a peer
     #[command(visible_alias = "rm")]
@@ -340,8 +356,20 @@ const PEER_COLS: &[Col] = &[
     col("ENDPOINT", "/endpoint"),
     col("ALLOWED IPS", "/allowed_ips"),
     col("KEEPALIVE", "/persistent_keepalive"),
+    col("PSK", "/_psk"),
     wide("PUBLIC KEY", "/public_key"),
 ];
+
+/// Table row for a peer: adds `_psk` (yes/no) so the PSK column shows
+/// whether the peer has one without printing it.
+fn peer_row(p: &Value) -> Value {
+    let mut r = p.clone();
+    let has = p
+        .get("preshared_key")
+        .is_some_and(|x| x.as_str().is_some_and(|s| !s.is_empty()));
+    r["_psk"] = json!(if has { "yes" } else { "no" });
+    r
+}
 const IPSEC_COLS: &[Col] = &[
     col("ID", "/id"),
     col("NAME", "/name"),
@@ -464,6 +492,8 @@ pub async fn run(ctx: &mut Ctx, cmd: VpnCmd) -> anyhow::Result<()> {
                     endpoint,
                     allowed_ips,
                     keepalive,
+                    psk_stdin: false,
+                    no_psk: false,
                 }),
             )
             .await
@@ -541,10 +571,11 @@ async fn list_all(ctx: &mut Ctx) -> anyhow::Result<()> {
         let t = output::table(&tunnels.iter().collect::<Vec<_>>(), WG_COLS, ctx.format());
         ctx.io.println(&t);
         for t in &tunnels {
-            let peers: Vec<&Value> = t["peers"]
+            let peers: Vec<Value> = t["peers"]
                 .as_array()
-                .map(|a| a.iter().collect())
+                .map(|a| a.iter().map(peer_row).collect())
                 .unwrap_or_default();
+            let peers: Vec<&Value> = peers.iter().collect();
             if !peers.is_empty() {
                 ctx.io.println(&format!(
                     "\n  Peers of {}:",
@@ -673,7 +704,11 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
         PeerCmd::List { tunnel } => {
             let mut v = client.get(&format!("/vpn/wg/{tunnel}/peers")).await?;
             redact_peer_secrets(&mut v);
-            ctx.list(&v, PEER_COLS)
+            if ctx.format().is_structured() {
+                return ctx.raw(&v);
+            }
+            let rows: Vec<Value> = output::rows(&v).into_iter().map(peer_row).collect();
+            ctx.list(&json!(rows), PEER_COLS)
         }
         PeerCmd::Add {
             tunnel,
@@ -683,11 +718,25 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
             endpoint,
             allowed_ips,
             keepalive,
+            psk_stdin,
+            no_psk,
         } => {
             let allowed = if allowed_ips == "auto" {
                 String::new()
             } else {
                 allowed_ips
+            };
+            // Omitted = the API generates one; "" = none.
+            let psk = if psk_stdin {
+                let k = prompt::read_line_raw(&mut ctx.io)?.trim().to_string();
+                if k.is_empty() {
+                    return Err(CliError::Usage("--psk-stdin: no key on stdin".into()).into());
+                }
+                Some(k)
+            } else if no_psk {
+                Some(String::new())
+            } else {
+                None
             };
             let body = Fields::new()
                 .set("name", name)
@@ -696,6 +745,7 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
                 .opt("endpoint", endpoint)
                 .set("allowed_ips", allowed)
                 .opt("keepalive", keepalive)
+                .opt("preshared_key", psk)
                 .into_value();
             let v = client
                 .post(&format!("/vpn/wg/{tunnel}/peers"), &body)
@@ -713,6 +763,11 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
                 ctx.io.eprintln(&format!(
                     "Fetch its config with: aifw vpn wg peers config {tunnel} {pid}"
                 ));
+            } else if !no_psk && !psk_stdin {
+                ctx.io.eprintln(&format!(
+                    "A preshared key was generated; the peer needs it too \
+                     (it's in: aifw vpn wg peers config {tunnel} {pid})"
+                ));
             }
             Ok(())
         }
@@ -723,12 +778,29 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
             endpoint,
             allowed_ips,
             keepalive,
+            generate_psk,
+            psk_stdin,
+            clear_psk,
         } => {
+            let psk = if psk_stdin {
+                let k = prompt::read_line_raw(&mut ctx.io)?.trim().to_string();
+                if k.is_empty() {
+                    return Err(CliError::Usage("--psk-stdin: no key on stdin".into()).into());
+                }
+                Some(k)
+            } else if clear_psk {
+                Some(String::new())
+            } else {
+                None
+            };
+            let psk_changed = psk.is_some() || generate_psk;
             let flags = Fields::new()
                 .opt("name", name)
                 .opt("endpoint", endpoint)
                 .opt("allowed_ips", allowed_ips)
-                .opt("keepalive", keepalive);
+                .opt("keepalive", keepalive)
+                .opt("preshared_key", psk)
+                .flag("generate_preshared_key", generate_psk, true);
             if flags.is_empty() {
                 return Err(CliError::Usage("nothing to change: pass a field flag".into()).into());
             }
@@ -738,6 +810,12 @@ async fn peers(ctx: &mut Ctx, client: &aifw_client::Client, cmd: PeerCmd) -> any
                     &flags.into_value(),
                 )
                 .await?;
+            if psk_changed && !ctx.format().is_structured() {
+                ctx.io.eprintln(&format!(
+                    "Preshared key changed: re-issue the peer's config \
+                     (aifw vpn wg peers config {tunnel} {peer}) and restart the tunnel"
+                ));
+            }
             ctx.message(&v, &format!("Updated peer {peer}"))
         }
         PeerCmd::Remove { tunnel, peer, yes } => {
