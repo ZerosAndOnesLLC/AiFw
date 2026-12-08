@@ -111,6 +111,12 @@ async fn sysrc_read_local(key: &str) -> Option<String> {
 }
 
 pub async fn reload(db_path: &Path) -> anyhow::Result<()> {
+    // Shaping first: rate limits are rendered into the filter anchor (#736),
+    // so the rule apply below is what loads them.
+    let shaping = create_shaping_engine(db_path).await?;
+    shaping.apply_queues().await?;
+    shaping.apply_rate_limits().await?;
+
     let engine = create_engine(db_path).await?;
     engine.apply_rules().await?;
     let rules = engine.list().await?;
@@ -119,9 +125,6 @@ pub async fn reload(db_path: &Path) -> anyhow::Result<()> {
     nat.apply_rules().await?;
     let nat_rules = nat.list().await?;
 
-    let shaping = create_shaping_engine(db_path).await?;
-    shaping.apply_queues().await?;
-    shaping.apply_rate_limits().await?;
     let queues = shaping.list_queues().await?;
     let rate_limits = shaping.list_rate_limits().await?;
 

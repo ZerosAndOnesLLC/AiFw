@@ -235,32 +235,45 @@ impl ShapingEngine {
         Ok(())
     }
 
-    /// Apply rate limit rules — generates pf tables, block rules, and pass rules with overload
+    /// Prepare pf for the current rate limits.
+    ///
+    /// Rate limits are enforced by the rule engine, inside the filter anchor
+    /// (#736): its overload tables and blocks come first, and each limit is
+    /// attached to the operator `pass` rules it covers, so a limit never
+    /// opens traffic the filter blocks. This only empties the legacy
+    /// `aifw-ratelimit` anchor (older releases loaded a standalone
+    /// `pass quick` there). **Callers must re-apply the rule engine**
+    /// (`RuleEngine::apply_rules`) afterwards for limit changes to load.
     pub async fn apply_rate_limits(&self) -> Result<()> {
-        let rules = self.list_rate_limits().await?;
-        let active: Vec<_> = rules
-            .iter()
-            .filter(|r| r.status == RateLimitStatus::Active)
-            .collect();
-
-        let mut pf_lines = Vec::new();
-        for r in &active {
-            pf_lines.push(r.to_pf_table());
-            pf_lines.push(r.to_pf_block_rule());
-            pf_lines.push(r.to_pf_rule());
-        }
-
-        tracing::info!(count = active.len(), "applying rate limit rules to pf");
-        // Rate limit rules go into the main rules anchor
+        let anchor = aifw_common::anchors::ratelimit_anchor(&self.anchor);
+        tracing::info!(%anchor, "rate limits load with the filter anchor; clearing legacy anchor");
         self.pf
-            .load_rules(
-                &aifw_common::anchors::ratelimit_anchor(&self.anchor),
-                &pf_lines,
-            )
+            .load_rules(&anchor, &[])
             .await
             .map_err(|e| AifwError::Pf(e.to_string()))?;
-
         Ok(())
+    }
+
+    /// Active rate limits, read straight from `pool` for the rule engine.
+    /// Empty when the shaping schema hasn't been created yet.
+    pub async fn active_rate_limits_on(pool: &SqlitePool) -> Result<Vec<RateLimitRule>> {
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rate_limit_rules'",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if exists.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, RateLimitRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {RATE_LIMIT_COLUMNS} FROM rate_limit_rules ORDER BY created_at ASC"
+        )))
+        .fetch_all(pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| r.into_rate_limit())
+            .filter(|r| !matches!(r, Ok(rl) if rl.status != RateLimitStatus::Active))
+            .collect()
     }
 
     // --- DB helpers ---

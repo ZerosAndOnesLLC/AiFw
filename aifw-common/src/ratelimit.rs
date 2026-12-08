@@ -1,3 +1,4 @@
+use crate::rule::{Action, Direction, IpVersion, Protocol, Rule, RuleMatch, StateTracking};
 use crate::types::{Address, Interface, PortRange};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -397,52 +398,104 @@ impl RateLimitRule {
         }
     }
 
-    /// Generate pf rule with overload protection
-    ///
-    /// Example: `pass in quick proto tcp to any port 22 keep state
-    ///           (max-src-conn 5, max-src-conn-rate 3/10, overload <bruteforce> flush global)`
-    pub fn to_pf_rule(&self) -> String {
-        let mut parts = vec!["pass in quick".to_string()];
-
-        if let Some(ref iface) = self.interface {
-            parts.push(format!("on {iface}"));
-        }
-
-        if self.protocol != crate::Protocol::Any {
-            parts.push(format!("proto {}", self.protocol));
-        }
-
-        if self.src_addr != Address::Any {
-            parts.push(format!("from {}", self.src_addr));
-        }
-
-        if self.dst_addr != Address::Any || self.dst_port.is_some() {
-            let dst = if self.dst_addr != Address::Any {
-                self.dst_addr.to_string()
-            } else {
-                "any".to_string()
-            };
-            parts.push(format!("to {dst}"));
-            if let Some(ref port) = self.dst_port {
-                parts.push(format!("port {port}"));
-            }
-        }
-
-        // State tracking with overload
-        let rate = format!("{}/{}", self.max_connections, self.window_secs);
+    /// pf state options that enforce this limit, for the inside of a
+    /// `keep state (…)` clause, e.g.
+    /// `max-src-conn 5, max-src-conn-rate 5/30, overload <bruteforce> flush global`.
+    pub fn state_limits(&self) -> String {
         let flush = if self.flush_states {
             " flush global"
         } else {
             ""
         };
-        parts.push(format!(
-            "keep state (max-src-conn {}, max-src-conn-rate {rate}, overload <{}>{})",
-            self.max_connections, self.overload_table, flush
-        ));
+        format!(
+            "max-src-conn {}, max-src-conn-rate {}/{}, overload <{}>{flush}",
+            self.max_connections, self.max_connections, self.window_secs, self.overload_table
+        )
+    }
 
-        parts.push(format!("label \"ratelimit-{}\"", self.name));
+    /// The part of the operator's `pass` rule `rule` that this limit
+    /// covers, as a rule to emit (with [`Self::state_limits`]) right before
+    /// `rule` (#736).
+    ///
+    /// A rate limit never permits anything by itself: it only throttles
+    /// traffic a filter rule already passes. The returned rule matches a
+    /// subset of what `rule` matches and keeps all of `rule`'s other
+    /// properties, so placing it immediately before `rule` changes no pass
+    /// or block decision — it only adds the connection limits.
+    ///
+    /// Errors (with the reason) when the two can't be safely intersected in
+    /// a single pf rule: `rule` isn't an inbound-capable, quick, stateful
+    /// pass; the matches are disjoint; or an intersection would need
+    /// negation of a non-`any` address, mixed address families, or a port
+    /// without a TCP/UDP protocol.
+    pub fn limit_pass_rule(&self, rule: &Rule) -> Result<Rule, &'static str> {
+        if rule.action != Action::Pass {
+            return Err("not a pass rule");
+        }
+        if !rule.quick {
+            return Err("pass rule is not quick");
+        }
+        if rule.state_options.tracking == StateTracking::None {
+            return Err("pass rule keeps no state");
+        }
+        let direction = match rule.direction {
+            Direction::In | Direction::Any => Direction::In,
+            Direction::Out => return Err("outbound pass rule"),
+        };
+        let interface = match (&rule.interface, &self.interface) {
+            (None, x) | (x, None) => x.clone(),
+            (Some(a), Some(b)) if a == b => Some(a.clone()),
+            _ => return Err("different interface"),
+        };
+        let protocol = match (rule.protocol, self.protocol) {
+            (Protocol::Any, p) | (p, Protocol::Any) => p,
+            (a, b) if a == b => a,
+            (Protocol::TcpUdp, p @ (Protocol::Tcp | Protocol::Udp))
+            | (p @ (Protocol::Tcp | Protocol::Udp), Protocol::TcpUdp) => p,
+            _ => return Err("different protocol"),
+        };
+        let src_addr = intersect_addr(&rule.rule_match.src_addr, rule.src_invert, &self.src_addr)?;
+        let dst_addr = intersect_addr(&rule.rule_match.dst_addr, rule.dst_invert, &self.dst_addr)?;
+        let dst_port = match (rule.rule_match.dst_port.clone(), self.dst_port.clone()) {
+            (None, p) | (p, None) => p,
+            (Some(a), Some(b)) => {
+                let (start, end) = (a.start.max(b.start), a.end.min(b.end));
+                if start > end {
+                    return Err("disjoint destination ports");
+                }
+                Some(PortRange { start, end })
+            }
+        };
+        let has_port = dst_port.is_some() || rule.rule_match.src_port.is_some();
+        if has_port && !matches!(protocol, Protocol::Tcp | Protocol::Udp | Protocol::TcpUdp) {
+            return Err("port match without a TCP/UDP protocol");
+        }
+        for addr in [&src_addr, &dst_addr] {
+            match (rule.ip_version, addr_is_v6(addr)) {
+                (IpVersion::Inet, Some(true)) | (IpVersion::Inet6, Some(false)) => {
+                    return Err("address family mismatch");
+                }
+                _ => {}
+            }
+        }
+        if let (Some(a), Some(b)) = (addr_is_v6(&src_addr), addr_is_v6(&dst_addr))
+            && a != b
+        {
+            return Err("address family mismatch");
+        }
 
-        parts.join(" ")
+        let mut limited = rule.clone();
+        limited.direction = direction;
+        limited.interface = interface;
+        limited.protocol = protocol;
+        limited.rule_match = RuleMatch {
+            src_addr,
+            src_port: rule.rule_match.src_port.clone(),
+            dst_addr,
+            dst_port,
+        };
+        limited.label = Some(format!("ratelimit-{}", self.name));
+        Ok(limited)
     }
 
     /// Generate the pf table definition for the overload table
@@ -456,6 +509,35 @@ impl RateLimitRule {
             "block in quick from <{}> label \"overload-{}\"",
             self.overload_table, self.name
         )
+    }
+}
+
+/// Intersect a filter rule's address match (`rule_addr`, negated when
+/// `rule_invert`) with a rate limit's (`limit`, never negated). Only the
+/// cases that stay a single pf address are handled.
+fn intersect_addr(
+    rule_addr: &Address,
+    rule_invert: bool,
+    limit: &Address,
+) -> Result<Address, &'static str> {
+    if *limit == Address::Any {
+        return Ok(rule_addr.clone());
+    }
+    if rule_invert {
+        return Err("negated address in pass rule");
+    }
+    if *rule_addr == Address::Any || rule_addr == limit {
+        return Ok(limit.clone());
+    }
+    Err("different address")
+}
+
+/// `Some(true)` for an IPv6 literal/network, `Some(false)` for IPv4, `None`
+/// when the family isn't fixed (`any`, tables).
+fn addr_is_v6(addr: &Address) -> Option<bool> {
+    match addr {
+        Address::Single(ip) | Address::Network(ip, _) => Some(ip.is_ipv6()),
+        Address::Any | Address::Table(_) => None,
     }
 }
 

@@ -42,15 +42,30 @@ pub const RATELIMIT: &str = "aifw-ratelimit";
 ///
 /// 1. `PLUGINS` — threat-feed and plugin drops.
 /// 2. `GEOIP` — country blocks / allow-list (block-only rules).
-/// 3. Multi-WAN (`PBR`, `MWAN_LEAK`, `MWAN_REPLY`) — route-to / reply-to
+/// 3. `RATELIMIT` — legacy and kept empty: rate limits now load inside
+///    `FILTER` (#736), where their overload tables and blocks lead the
+///    anchor and each limit rides on the pass rules it covers.
+/// 4. `HA` — CARP / pfsync passes (narrow, protocol-specific), ahead of
+///    `FILTER`'s catch-all block so cluster traffic on an interface without
+///    a matching filter rule isn't dropped (#737).
+/// 5. Multi-WAN (`PBR`, `MWAN_LEAK`, `MWAN_REPLY`) — route-to / reply-to
 ///    decisions, made with `pass quick`, before general filtering.
-/// 4. `FILTER`, then the per-domain anchors.
+/// 6. `FILTER`, then the per-domain anchors.
 ///
 /// `NAT` additionally needs `nat-anchor`/`rdr-anchor` hooks. `aifw-setup`
 /// writes this list; the API heals missing hooks and reorders existing
 /// ones from it (`aifw-api/src/pf_conf_patch.rs`).
 pub const FILTER_HOOKS: &[&str] = &[
-    PLUGINS, GEOIP, PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, RATELIMIT, VPN, TLS, HA,
+    PLUGINS, GEOIP, RATELIMIT, HA, PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, VPN, TLS,
+];
+
+/// Root-ruleset blocks for the brute-force and AI-response tables. They must
+/// precede every filter hook: placed after the anchors (as before #736),
+/// the anchors' `quick` rules decide every packet first and these never
+/// match.
+pub const ROOT_OVERLOAD_BLOCKS: &[&str] = &[
+    "block in quick from <bruteforce>",
+    "block in quick from <ai_blocked>",
 ];
 
 /// Rate-limit anchor derived from a filter anchor.
@@ -89,13 +104,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{a} missing from FILTER_HOOKS"))
         };
         assert_eq!(pos(PLUGINS), 0, "plugin drops must run first");
-        for pass_quick in [
-            PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, RATELIMIT, VPN, TLS, HA,
-        ] {
+        for pass_quick in [PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, VPN, TLS, HA] {
             assert!(
                 pos(GEOIP) < pos(pass_quick),
                 "{GEOIP} must be hooked before {pass_quick}"
             );
         }
+    }
+
+    /// #737: CARP / pfsync passes must be seen before `FILTER`'s catch-all
+    /// `block … quick`; #736: the legacy rate-limit anchor sits with the
+    /// block-only anchors, never behind `FILTER`.
+    #[test]
+    fn ha_and_ratelimit_precede_filter() {
+        let pos = |a: &str| FILTER_HOOKS.iter().position(|h| *h == a).unwrap();
+        assert!(pos(HA) < pos(FILTER), "{HA} must be hooked before {FILTER}");
+        assert!(pos(RATELIMIT) < pos(FILTER));
+        assert!(pos(GEOIP) < pos(HA), "geo-IP drops still apply first");
     }
 }

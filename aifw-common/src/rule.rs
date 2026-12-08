@@ -387,6 +387,18 @@ impl Rule {
     /// caller (rule engine) is responsible for resolving/validating the
     /// gateway record before passing it here.
     pub fn to_pf_rule_routed(&self, anchor: &str, route_to: Option<(&str, &str)>) -> String {
+        self.to_pf_rule_limited(anchor, route_to, None)
+    }
+
+    /// [`Self::to_pf_rule_routed`] plus extra pf state options (e.g. the
+    /// `max-src-conn …, overload <t>` of a rate limit, #736) merged into the
+    /// state clause's option list. Ignored when the rule keeps no state.
+    pub fn to_pf_rule_limited(
+        &self,
+        anchor: &str,
+        route_to: Option<(&str, &str)>,
+        state_limits: Option<&str>,
+    ) -> String {
         let _ = anchor;
         let mut parts = Vec::new();
 
@@ -461,8 +473,15 @@ impl Rule {
         let state_str = self.state_options.tracking.to_string();
         if !state_str.is_empty() && self.action == Action::Pass {
             let mut state_part = state_str;
-            if let Some(ref policy) = self.state_options.policy {
-                state_part.push_str(&format!(" ({policy})"));
+            let opts: Vec<String> = self
+                .state_options
+                .policy
+                .iter()
+                .map(|p| p.to_string())
+                .chain(state_limits.map(str::to_string))
+                .collect();
+            if !opts.is_empty() {
+                state_part.push_str(&format!(" ({})", opts.join(", ")));
             }
             if let Some(ref adaptive) = self.state_options.adaptive_timeouts {
                 state_part.push_str(&format!(

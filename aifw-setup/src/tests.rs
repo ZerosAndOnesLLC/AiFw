@@ -91,6 +91,16 @@ mod tests {
         assert!(pf.contains("anchor \"aifw\""));
         assert!(pf.contains("table <bruteforce>"));
         assert!(pf.contains("table <ai_blocked>"));
+        // #736: overload/AI blocks run before every filter anchor, whose
+        // quick rules would otherwise decide the packet first.
+        let first_hook = pf.find("anchor \"aifw-plugins\"").unwrap();
+        for rule in aifw_common::anchors::ROOT_OVERLOAD_BLOCKS {
+            let at = pf.find(rule).unwrap_or_else(|| panic!("{rule} missing"));
+            assert!(at < first_hook, "{rule} must precede the filter anchors");
+            assert_eq!(pf.matches(rule).count(), 1);
+        }
+        // #737: CARP/pfsync anchor is hooked before the filter anchor.
+        assert!(pf.find("anchor \"aifw-ha\"").unwrap() < pf.find("\nanchor \"aifw\"\n").unwrap());
         assert!(pf.contains("scrub in all"));
         assert!(pf.contains("set skip on lo0"));
         assert!(pf.contains("set skip on pfsync0"));

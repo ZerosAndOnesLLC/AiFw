@@ -381,8 +381,12 @@ impl RuleEngine {
         let rules = self.db.list_active_rules().await?;
         let schedules = self.db.list_schedule_specs().await?;
         let gateways = self.db.list_gateway_routes().await;
+        let rate_limits =
+            crate::shaping::ShapingEngine::active_rate_limits_on(self.db.pool()).await?;
         let now = chrono::Local::now().naive_local();
-        let mut pf_rules: Vec<String> = rules
+        let mut limit_used = vec![false; rate_limits.len()];
+        let mut pf_rules: Vec<String> = Vec::new();
+        for r in rules
             .iter()
             .filter(|r| r.status == RuleStatus::Active)
             .filter(|r| {
@@ -398,11 +402,28 @@ impl RuleEngine {
                     now,
                 )
             })
-            .map(|r| {
-                let route = resolve_rule_route(r, &gateways);
-                r.to_pf_rule_routed(&self.anchor, route)
-            })
-            .collect();
+        {
+            let route = resolve_rule_route(r, &gateways);
+            // Rate limits (#736): the covered part of this pass rule, with
+            // the limit's state options, goes right before it.
+            for (i, rl) in rate_limits.iter().enumerate() {
+                if let Ok(limited) = rl.limit_pass_rule(r) {
+                    limit_used[i] = true;
+                    pf_rules.push(limited.to_pf_rule_limited(
+                        &self.anchor,
+                        route,
+                        Some(&rl.state_limits()),
+                    ));
+                }
+            }
+            pf_rules.push(r.to_pf_rule_routed(&self.anchor, route));
+        }
+        for (rl, used) in rate_limits.iter().zip(&limit_used) {
+            if !used {
+                tracing::warn!(rate_limit = %rl.name,
+                    "rate limit covers no active quick stateful pass rule; it limits nothing");
+            }
+        }
 
         // Inject extra rules (VPN pass rules, etc.) before the first block rule
         let extras = self.extra_rules.read().await;
@@ -415,7 +436,23 @@ impl RuleEngine {
                 pf_rules.extend(extras.iter().cloned());
             }
         }
-        Ok(pf_rules)
+
+        // Overload tables and their blocks lead the anchor (#736), so a
+        // source a limit has tripped is dropped before any pass rule —
+        // including VPN extras. Tables are anchor-local in pf, which is why
+        // they live here with the rules that fill them.
+        let mut head: Vec<String> = Vec::new();
+        for rl in &rate_limits {
+            let table = rl.to_pf_table();
+            if !head.contains(&table) {
+                head.push(table);
+            }
+        }
+        for rl in &rate_limits {
+            head.push(rl.to_pf_block_rule());
+        }
+        head.extend(pf_rules);
+        Ok(head)
     }
 
     /// Generate pf rules from active rules and load them into the pf anchor.
