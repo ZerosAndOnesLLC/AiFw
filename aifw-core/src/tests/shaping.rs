@@ -174,30 +174,86 @@ async fn test_ratelimit_validation() {
     assert!(engine.add_rate_limit(rl).await.is_err());
 }
 
+/// #736: rate limits load inside the filter anchor — overload table and
+/// block first, then each limit attached right before the pass rule it
+/// covers — and the legacy `aifw-ratelimit` anchor is emptied.
 #[tokio::test]
-async fn test_ratelimit_apply() {
+async fn test_ratelimit_apply_rides_on_filter_pass_rules() {
     let db = Database::new_in_memory().await.unwrap();
     let mock = Arc::new(aifw_pf::PfMock::new());
     let pf: Arc<dyn PfBackend> = mock.clone();
-    let engine = crate::shaping::ShapingEngine::new(db.pool().clone(), pf);
-    engine.migrate().await.unwrap();
+    let shaping = crate::shaping::ShapingEngine::new(db.pool().clone(), pf.clone());
+    shaping.migrate().await.unwrap();
+    let rules = RuleEngine::new(db.pool().clone(), pf);
 
-    engine
-        .add_rate_limit(RateLimitRule::new(
-            "ssh".to_string(),
-            Protocol::Tcp,
-            5,
-            30,
-            "bruteforce".to_string(),
-        ))
-        .await
-        .unwrap();
+    let mut ssh = RateLimitRule::new(
+        "ssh".to_string(),
+        Protocol::Tcp,
+        5,
+        30,
+        "bruteforce".to_string(),
+    );
+    ssh.dst_port = Some(PortRange { start: 22, end: 22 });
+    shaping.add_rate_limit(ssh).await.unwrap();
+    // A limit with no covering pass rule must not open anything.
+    let mut dns = RateLimitRule::new("dns".to_string(), Protocol::Tcp, 50, 10, "dnsflood".into());
+    dns.dst_port = Some(PortRange { start: 53, end: 53 });
+    shaping.add_rate_limit(dns).await.unwrap();
 
-    engine.apply_rate_limits().await.unwrap();
+    let mut pass_ssh = Rule::new(
+        Action::Pass,
+        Direction::In,
+        Protocol::Tcp,
+        RuleMatch {
+            src_addr: Address::Any,
+            src_port: None,
+            dst_addr: Address::Any,
+            dst_port: Some(PortRange { start: 22, end: 22 }),
+        },
+    );
+    pass_ssh.priority = 10;
+    rules.add(pass_ssh).await.unwrap();
+    let mut block_all = Rule::new(
+        Action::Block,
+        Direction::In,
+        Protocol::Any,
+        RuleMatch {
+            src_addr: Address::Any,
+            src_port: None,
+            dst_addr: Address::Any,
+            dst_port: None,
+        },
+    );
+    block_all.priority = 1000;
+    rules.add(block_all).await.unwrap();
+    rules
+        .set_extra_rules(vec![
+            "pass in quick proto udp to any port 51820".to_string(),
+        ])
+        .await;
 
-    let pf_rules = mock.get_rules("aifw-ratelimit").await.unwrap();
-    assert_eq!(pf_rules.len(), 3); // table + block + pass
-    assert!(pf_rules[0].contains("table <bruteforce>"));
-    assert!(pf_rules[1].contains("block in quick from <bruteforce>"));
-    assert!(pf_rules[2].contains("overload <bruteforce>"));
+    shaping.apply_rate_limits().await.unwrap();
+    rules.apply_rules().await.unwrap();
+
+    assert!(mock.get_rules("aifw-ratelimit").await.unwrap().is_empty());
+    let got = mock.get_rules("aifw").await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            "table <bruteforce> persist",
+            "table <dnsflood> persist",
+            "block in quick from <bruteforce> label \"overload-ssh\"",
+            "block in quick from <dnsflood> label \"overload-dns\"",
+            "pass in quick proto tcp to any port 22 keep state (max-src-conn 5, \
+             max-src-conn-rate 5/30, overload <bruteforce> flush global) label \"ratelimit-ssh\"",
+            "pass in quick proto tcp to any port 22 keep state",
+            "pass in quick proto udp to any port 51820",
+            "block in log quick",
+        ]
+    );
+    // Nothing passes port 53: the dns limit permitted nothing on its own.
+    assert!(
+        !got.iter()
+            .any(|l| l.starts_with("pass") && l.contains("port 53"))
+    );
 }

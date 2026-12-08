@@ -91,6 +91,15 @@ pub fn generate_pf_conf(config: &SetupConfig) -> String {
     );
     lines.push(String::new());
 
+    // Block overloaded / AI-flagged sources ahead of every filter anchor:
+    // the anchors decide packets with `quick` rules, so anything after
+    // them never matches (#736).
+    lines.push("# Overload block rules".to_string());
+    for rule in aifw_common::anchors::ROOT_OVERLOAD_BLOCKS {
+        lines.push((*rule).to_string());
+    }
+    lines.push(String::new());
+
     lines.push("# AiFw filter anchors".to_string());
     // Order comes from aifw_common::anchors::FILTER_HOOKS: block-only
     // anchors (plugins, geo-IP) first, then multi-WAN so policy-routing
@@ -122,12 +131,6 @@ pub fn generate_pf_conf(config: &SetupConfig) -> String {
     if config.lan_interface.is_some() {
         lines.push("antispoof quick for $lan_if".to_string());
     }
-    lines.push(String::new());
-
-    // Block overloaded IPs
-    lines.push("# Overload block rules".to_string());
-    lines.push("block in quick from <bruteforce>".to_string());
-    lines.push("block in quick from <ai_blocked>".to_string());
     lines.push(String::new());
 
     // Allow ICMP

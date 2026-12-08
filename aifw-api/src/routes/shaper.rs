@@ -96,6 +96,11 @@ pub async fn apply_shaper(
             tracing::error!(error = %e, "shaper apply: rate limits");
             internal()
         })?;
+    // Rate limits are rendered into the filter anchor (#736).
+    state.rule_engine.apply_rules().await.map_err(|e| {
+        tracing::error!(error = %e, "shaper apply: filter rules (rate limits)");
+        internal()
+    })?;
     Ok(Json(MessageResponse {
         message: "shaper configuration applied and verified".into(),
     }))

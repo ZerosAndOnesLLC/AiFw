@@ -58,7 +58,8 @@ pub async fn ratelimit_add(
 
     let rule = engine.add_rate_limit(rule).await?;
     println!("Added rate limit {}", rule.id);
-    println!("  pf: {}", rule.to_pf_rule());
+    println!("  limits: {}", rule.state_limits());
+    println!("  applies to the filter pass rules it covers on the next `aifw reload`");
     Ok(())
 }
 

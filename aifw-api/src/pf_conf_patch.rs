@@ -94,8 +94,42 @@ pub fn patch_pf_conf(content: &str) -> Option<String> {
     }
 
     changed |= reorder_filter_hooks(&mut out);
+    changed |= hoist_overload_blocks(&mut out);
 
     changed.then(|| out.join("\n") + "\n")
+}
+
+/// Move the root `<bruteforce>` / `<ai_blocked>` blocks
+/// ([`anchors::ROOT_OVERLOAD_BLOCKS`]) that sit after the first AiFw filter
+/// hook to just before it (#736). Files written before #736 have them after
+/// every anchor, where the anchors' `quick` rules have already decided the
+/// packet. Returns whether anything moved.
+fn hoist_overload_blocks(lines: &mut Vec<String>) -> bool {
+    let is_filter_hook = |l: &str| {
+        let t = l.trim();
+        anchors::FILTER_HOOKS.iter().any(|a| t == hook(a))
+    };
+    let Some(first_hook) = lines.iter().position(|l| is_filter_hook(l)) else {
+        return false;
+    };
+    let late: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .skip(first_hook)
+        .filter(|(_, l)| anchors::ROOT_OVERLOAD_BLOCKS.contains(&l.trim()))
+        .map(|(i, _)| i)
+        .collect();
+    if late.is_empty() {
+        return false;
+    }
+    let moved: Vec<String> = late.iter().map(|&i| lines[i].clone()).collect();
+    for &i in late.iter().rev() {
+        lines.remove(i);
+    }
+    for (k, rule) in moved.into_iter().enumerate() {
+        lines.insert(first_hook + k, rule);
+    }
+    true
 }
 
 /// Put the known AiFw filter hooks in `lines` into [`anchors::FILTER_HOOKS`]
@@ -235,6 +269,32 @@ mod tests {
         assert_eq!(patched.lines().count(), pre_735().lines().count());
         assert!(patched.find(ND_RULE).unwrap() < patched.find("anchor \"aifw-plugins\"").unwrap());
         assert!(patched.ends_with("block in log all\npass out all keep state\n"));
+        // Idempotent.
+        assert_eq!(patch_pf_conf(&patched), None);
+    }
+
+    /// #736/#737: a pre-#736 file has the overload blocks after every
+    /// anchor and `aifw-ha` behind `aifw`. Both get fixed in place.
+    #[test]
+    fn pre_736_file_gets_overload_blocks_and_ha_ahead_of_filter() {
+        let old = pre_735()
+            + "\n# Anti-spoofing\nantispoof quick for $wan_if\n\n# Overload block rules\n\
+               block in quick from <bruteforce>\nblock in quick from <ai_blocked>\n";
+        let patched = patch_pf_conf(&old).expect("must patch");
+        let want: Vec<String> = anchors::FILTER_HOOKS.iter().map(|a| hook(a)).collect();
+        assert_eq!(hook_order(&patched), want);
+        let pos = |needle: &str| patched.find(needle).unwrap();
+        let first_hook = pos("anchor \"aifw-plugins\"");
+        for rule in anchors::ROOT_OVERLOAD_BLOCKS {
+            assert!(
+                pos(rule) < first_hook,
+                "{rule} must precede the filter hooks"
+            );
+            assert_eq!(patched.matches(rule).count(), 1, "{rule} duplicated");
+        }
+        assert!(pos("anchor \"aifw-ha\"") < pos("\nanchor \"aifw\"\n"));
+        assert!(pos(ND_RULE) < pos("block in quick from <bruteforce>"));
+        assert_eq!(patched.lines().count(), old.lines().count());
         // Idempotent.
         assert_eq!(patch_pf_conf(&patched), None);
     }

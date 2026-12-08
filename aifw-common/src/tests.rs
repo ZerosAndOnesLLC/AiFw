@@ -634,8 +634,7 @@ mod tests {
         assert!(pf.contains("bandwidth 30%"));
     }
 
-    #[test]
-    fn test_rate_limit_pf_rule() {
+    fn ssh_limit() -> RateLimitRule {
         let mut rl = RateLimitRule::new(
             "ssh-brute".to_string(),
             Protocol::Tcp,
@@ -644,13 +643,130 @@ mod tests {
             "bruteforce".to_string(),
         );
         rl.dst_port = Some(PortRange { start: 22, end: 22 });
-        let pf = rl.to_pf_rule();
-        assert!(pf.contains("proto tcp"));
-        assert!(pf.contains("port 22"));
-        assert!(pf.contains("max-src-conn 5"));
-        assert!(pf.contains("max-src-conn-rate 5/30"));
-        assert!(pf.contains("overload <bruteforce>"));
-        assert!(pf.contains("flush global"));
+        rl
+    }
+
+    fn pass_rule(protocol: Protocol, dst_port: Option<PortRange>) -> Rule {
+        let mut r = Rule::new(
+            Action::Pass,
+            Direction::In,
+            protocol,
+            RuleMatch {
+                src_addr: Address::Any,
+                src_port: None,
+                dst_addr: Address::Any,
+                dst_port,
+            },
+        );
+        r.interface = Some(Interface("em0".to_string()));
+        r.label = Some("wan-in".to_string());
+        r
+    }
+
+    #[test]
+    fn test_rate_limit_state_limits() {
+        assert_eq!(
+            ssh_limit().state_limits(),
+            "max-src-conn 5, max-src-conn-rate 5/30, overload <bruteforce> flush global"
+        );
+    }
+
+    /// #736: a limit narrows a broader pass rule to what it covers and
+    /// carries every other property of that pass rule.
+    #[test]
+    fn test_rate_limit_narrows_broader_pass_rule() {
+        let rule = pass_rule(
+            Protocol::TcpUdp,
+            Some(PortRange {
+                start: 1,
+                end: 1024,
+            }),
+        );
+        let limited = ssh_limit().limit_pass_rule(&rule).unwrap();
+        let pf = limited.to_pf_rule_limited("aifw", None, Some(&ssh_limit().state_limits()));
+        assert_eq!(
+            pf,
+            "pass in quick on em0 proto tcp to any port 22 keep state \
+             (max-src-conn 5, max-src-conn-rate 5/30, overload <bruteforce> flush global) \
+             label \"ratelimit-ssh-brute\""
+        );
+    }
+
+    /// A limit never permits anything on its own: no covering pass rule,
+    /// no limited rule.
+    #[test]
+    fn test_rate_limit_never_widens() {
+        let rl = ssh_limit();
+        // Disjoint port.
+        let web = pass_rule(
+            Protocol::Tcp,
+            Some(PortRange {
+                start: 443,
+                end: 443,
+            }),
+        );
+        assert!(rl.limit_pass_rule(&web).is_err());
+        // Block rules, outbound, non-quick and stateless passes are skipped.
+        let mut block = pass_rule(Protocol::Tcp, None);
+        block.action = Action::Block;
+        assert!(rl.limit_pass_rule(&block).is_err());
+        let mut out = pass_rule(Protocol::Tcp, None);
+        out.direction = Direction::Out;
+        assert!(rl.limit_pass_rule(&out).is_err());
+        let mut slow = pass_rule(Protocol::Tcp, None);
+        slow.quick = false;
+        assert!(rl.limit_pass_rule(&slow).is_err());
+        let mut stateless = pass_rule(Protocol::Tcp, None);
+        stateless.state_options.tracking = StateTracking::None;
+        assert!(rl.limit_pass_rule(&stateless).is_err());
+        // Different interface.
+        let mut lan = RateLimitRule::new("x".into(), Protocol::Tcp, 5, 30, "t".into());
+        lan.interface = Some(Interface("em1".to_string()));
+        assert!(
+            lan.limit_pass_rule(&pass_rule(Protocol::Tcp, None))
+                .is_err()
+        );
+        // A negated source can't be narrowed in a single pf rule.
+        let mut neg = pass_rule(Protocol::Tcp, None);
+        neg.rule_match.src_addr = Address::Network(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8);
+        neg.src_invert = true;
+        let mut from_net = ssh_limit();
+        from_net.src_addr = Address::Single(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+        assert!(from_net.limit_pass_rule(&neg).is_err());
+    }
+
+    /// A port needs tcp/udp in pf; an intersection that would emit a port
+    /// with `proto any` (an anchor-breaking load error) is refused.
+    #[test]
+    fn test_rate_limit_refuses_port_without_proto() {
+        let mut any_port = RateLimitRule::new("x".into(), Protocol::Any, 5, 30, "t".into());
+        any_port.dst_port = Some(PortRange { start: 22, end: 22 });
+        assert!(
+            any_port
+                .limit_pass_rule(&pass_rule(Protocol::Any, None))
+                .is_err()
+        );
+    }
+
+    /// Address families must agree with the pass rule's `inet`/`inet6`.
+    #[test]
+    fn test_rate_limit_refuses_family_mismatch() {
+        let mut v6_rule = pass_rule(Protocol::Tcp, None);
+        v6_rule.ip_version = IpVersion::Inet6;
+        let mut v4_src = ssh_limit();
+        v4_src.src_addr = Address::Single(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+        assert!(v4_src.limit_pass_rule(&v6_rule).is_err());
+    }
+
+    /// The state policy and the limit share one option list.
+    #[test]
+    fn test_rule_state_limits_merge_with_policy() {
+        let mut rule = pass_rule(Protocol::Tcp, Some(PortRange { start: 22, end: 22 }));
+        rule.state_options.policy = Some(StatePolicy::IfBound);
+        let pf = rule.to_pf_rule_limited("aifw", None, Some("max-src-conn 5"));
+        assert!(pf.contains("keep state (if-bound, max-src-conn 5)"), "{pf}");
+        // Without limits the rendering is unchanged.
+        assert!(rule.to_pf_rule("aifw").contains("keep state (if-bound)"));
     }
 
     #[test]
@@ -679,8 +795,7 @@ mod tests {
             "overload".to_string(),
         );
         rl.flush_states = false;
-        let pf = rl.to_pf_rule();
-        assert!(!pf.contains("flush"));
+        assert!(!rl.state_limits().contains("flush"));
     }
 
     #[test]
