@@ -18,7 +18,9 @@ on:
         required: true
 
 permissions:
-  contents: read
+  # generate-notes is read-only in effect, but GitHub requires contents:
+  # write for it; with read it 403s and the post has no changelog.
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.tag }}
