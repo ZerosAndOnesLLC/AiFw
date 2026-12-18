@@ -720,7 +720,7 @@ async fn generate_unbound_conf(pool: &SqlitePool) -> String {
 
     // Domain overrides (forward zones)
     let domains = sqlx::query_as::<_, (String, String)>(
-        "SELECT domain, server FROM dns_domain_overrides WHERE enabled = 1",
+        "SELECT domain, server FROM dns_domain_overrides WHERE enabled = 1 ORDER BY domain, server",
     )
     .fetch_all(pool)
     .await
@@ -818,10 +818,19 @@ async fn generate_rdns_conf(pool: &SqlitePool) -> String {
             .unwrap_or(0);
     let need_auth = hosts_count > 0 || c.register_dhcp;
 
+    // IPv6 addresses need brackets in a socket address (`[::]:53`); the
+    // bare form (`:::53`) doesn't parse and rDNS refuses to start (#781).
     let listen_udp: Vec<String> = c
         .listen_interfaces
         .iter()
-        .map(|i| format!("\"{}:{}\"", i, c.port))
+        .map(|i| {
+            let host = i.trim().trim_matches(['[', ']']);
+            if host.contains(':') {
+                format!("\"[{}]:{}\"", host, c.port)
+            } else {
+                format!("\"{}:{}\"", host, c.port)
+            }
+        })
         .collect();
     let listen_tcp = listen_udp.clone();
 
@@ -886,7 +895,7 @@ async fn generate_rdns_conf(pool: &SqlitePool) -> String {
 
     // Per-domain forward zones
     let domains = sqlx::query_as::<_, (String, String)>(
-        "SELECT domain, server FROM dns_domain_overrides WHERE enabled = 1",
+        "SELECT domain, server FROM dns_domain_overrides WHERE enabled = 1 ORDER BY domain, server",
     )
     .fetch_all(pool)
     .await
@@ -1580,6 +1589,80 @@ fn backend_service(b: &str) -> Option<(&'static str, &'static str)> {
         "unbound" => Some(("local_unbound", "local_unbound_enable")),
         _ => None,
     }
+}
+
+/// Live rDNS config file.
+const RDNS_CONF: &str = "/usr/local/etc/rdns/rdns.toml";
+
+/// Bring the live rDNS config in line with what this release generates,
+/// at API start (#781). Config files were only rewritten when an operator
+/// applied DNS settings, so an appliance kept whatever an older release
+/// wrote — e.g. no `[security] allow_recursion`, which rDNS 1.21.0 turns
+/// into "recursion for loopback only": every LAN client gets REFUSED.
+///
+/// Only acts when rDNS is the enabled backend. The candidate is checked
+/// with `rdns --check-config` first (rDNS 1.21.0 refuses unknown keys at
+/// startup); a config it rejects is never installed. When the file is
+/// unchanged nothing is written and rDNS isn't restarted.
+pub async fn reconcile_rdns_config(state: &AppState) {
+    if sysrc_get("rdns_enable").await.as_deref() != Some("YES") {
+        return;
+    }
+    let wanted = generate_rdns_conf(&state.pool).await;
+    let current = tokio::fs::read_to_string(RDNS_CONF)
+        .await
+        .unwrap_or_default();
+    if current == wanted {
+        return;
+    }
+    if let Err(e) = check_rdns_config(&wanted).await {
+        tracing::error!(error = %e, "rdns: regenerated config fails rdns --check-config; keeping the installed one");
+        return;
+    }
+    if let Err(code) = write_backend_config_files(state, "rdns").await {
+        tracing::error!(%code, "rdns: writing the regenerated config failed");
+        return;
+    }
+    let restart = aifw_core::sudo::service("rdns", "restart").await;
+    if aifw_core::sudo::warn_on_fail("rdns: restart after config refresh", &restart) {
+        tracing::info!("rdns: config refreshed to this release's format and rdns restarted");
+    }
+}
+
+/// Validate a candidate rdns.toml with the installed rDNS. An rDNS that
+/// predates `--check-config` can't judge it; that isn't an error.
+async fn check_rdns_config(conf: &str) -> Result<(), String> {
+    let dir =
+        std::env::temp_dir().join(format!("aifw-rdns-check-{}", uuid::Uuid::new_v4().simple()));
+    tokio::fs::create_dir(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = dir.join("rdns.toml");
+    let res = async {
+        tokio::fs::write(&path, conf)
+            .await
+            .map_err(|e| e.to_string())?;
+        let path = path.to_string_lossy().into_owned();
+        run_cmd_timeout(
+            "/usr/local/sbin/rdns",
+            &["--check-config", "--config", &path],
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let out = res?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if stderr.contains("unexpected argument")
+        || stderr.contains("--check-config") && stderr.contains("unrecognized")
+    {
+        return Ok(());
+    }
+    Err(stderr.trim().to_string())
 }
 
 /// Write config files for a backend. Does not touch services.
@@ -2341,6 +2424,96 @@ mod tests {
             conf.contains("allow_recursion = [\"127.0.0.0/8\", \"::1/128\", \"10.1.0.0/16\"]"),
             "{conf}"
         );
+    }
+
+    /// #781: every config shape AiFw generates must load in the rDNS it
+    /// ships — 1.21.0 refuses unknown keys and unparseable ACL entries.
+    /// Runs `rdns --check-config` when AIFW_RDNS_BIN points at an rdns
+    /// binary; without one it only checks the generator's invariants.
+    #[tokio::test]
+    async fn generated_rdns_configs_pass_rdns_check_config() {
+        let db = aifw_core::Database::new_in_memory().await.unwrap();
+        let pool = db.pool().clone();
+        super::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS interface_roles (interface_name TEXT PRIMARY KEY, \
+             role TEXT NOT NULL, updated_at TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let minimal = super::generate_rdns_conf(&pool).await;
+
+        // Everything switched on.
+        for (k, v) in [
+            ("listen_interfaces", "0.0.0.0,::"),
+            ("port", "53"),
+            ("dnssec", "true"),
+            ("dns64", "true"),
+            ("dns64_prefix", "64:ff9b::/96"),
+            ("register_dhcp", "true"),
+            ("forwarding_enabled", "true"),
+            ("forwarding_servers", "1.1.1.1,2606:4700:4700::1111"),
+            ("blocklists_enabled", "true"),
+            ("blocklist_urls", "https://example.com/list.txt"),
+            ("log_queries", "true"),
+            ("log_verbosity", "3"),
+            ("query_timeout_ms", "2500"),
+            ("cache_max_ttl", "3600"),
+            ("cache_min_ttl", "30"),
+        ] {
+            super::save_key(&pool, k, v).await;
+        }
+        sqlx::query(
+            "INSERT INTO dns_host_overrides (id, hostname, domain, record_type, value, enabled, created_at) \
+             VALUES ('h1', 'nas', 'home.lan', 'A', '172.29.50.10', 1, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dns_domain_overrides (id, domain, server, enabled, created_at) \
+             VALUES ('d1', 'corp.example', '10.0.0.53', 1, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dns_access_lists (id, network, action, description, created_at) \
+             VALUES ('a1', '172.29.0.0/16', 'allow', '', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let full = super::generate_rdns_conf(&pool).await;
+
+        for (name, conf) in [("minimal", &minimal), ("full", &full)] {
+            assert!(conf.contains("allow_recursion = ["), "{name}: {conf}");
+        }
+        assert!(full.contains("\"172.29.0.0/16\""), "{full}");
+
+        let Ok(bin) = std::env::var("AIFW_RDNS_BIN") else {
+            eprintln!("AIFW_RDNS_BIN not set; skipping rdns --check-config");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("aifw-rdns-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, conf) in [("minimal", &minimal), ("full", &full)] {
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, conf).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["--check-config", "--config"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} config rejected by {bin}: {}\n{conf}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;

@@ -1766,6 +1766,13 @@ async fn async_main() -> anyhow::Result<()> {
     ensure_rc_services_enabled(&state.pool).await;
     // #205: keep the newsyslog fragment in step with the stored policy.
     aifw_core::log_rotation::ensure_applied(&state.pool).await;
+    // #781: rewrite rdns.toml in this release's format when rDNS is the
+    // resolver (older releases' files lack settings newer rDNS requires).
+    // Background: a restart of rDNS must not hold up the API coming up.
+    tokio::spawn({
+        let state = state.clone();
+        async move { dns_resolver::reconcile_rdns_config(&state).await }
+    });
 
     // Continue an OS release upgrade across the mid-flow reboot (#613):
     // after booting the new kernel this runs the remaining
