@@ -209,7 +209,7 @@ or `-f -` for stdin) takes it in the API's shape — `list -o json` shows exampl
 | `aifw schedules …` | Time-of-day windows for rules |
 | `aifw geoip list\|add\|edit\|rm\|lookup\|database\|refresh\|import` | Country rules and the GeoLite2 database |
 | `aifw queue …` | Traffic-shaping queues |
-| `aifw ratelimit …` | Per-source connection rate limits (local only — no API yet). A limit throttles traffic your filter `pass` rules already allow and never opens anything by itself; sources that trip it land in its overload table and are dropped. Applied on `aifw reload`. |
+| `aifw ratelimit …` | Per-source connection rate limits (local only — no API yet). A limit throttles traffic your filter `pass` rules already allow and never opens anything by itself; sources that trip it land in its overload table and are dropped. Limits count TCP connections only (pf's `max-src-conn`), so they attach to the TCP part of matching pass rules. The name is 1-40 of `A-Z a-z 0-9 _ . -`; the overload table is 1-31 of `A-Z a-z 0-9 _ -`, starts with a letter and can't share a name with an alias. Applied on `aifw reload`. |
 
 ```sh
 aifw rules add --action pass --proto tcp --dst 10.0.0.5 --dst-port 443 --interface em0 --label web

@@ -59,14 +59,20 @@ pub const FILTER_HOOKS: &[&str] = &[
     PLUGINS, GEOIP, RATELIMIT, HA, PBR, MWAN_LEAK, MWAN_REPLY, FILTER, NAT, VPN, TLS,
 ];
 
-/// Root-ruleset blocks for the brute-force and AI-response tables. They must
-/// precede every filter hook: placed after the anchors (as before #736),
-/// the anchors' `quick` rules decide every packet first and these never
-/// match.
+/// Root-ruleset blocks for the brute-force and AI-response tables. Placed
+/// right after the [`OVERLOAD_BLOCKS_AFTER`] hook: after the HA passes (a
+/// false positive must not cut CARP/pfsync between peers) and ahead of
+/// multi-WAN and the filter, whose `quick` rules would otherwise decide
+/// every packet first (before #736 these sat after every anchor and never
+/// matched).
 pub const ROOT_OVERLOAD_BLOCKS: &[&str] = &[
     "block in quick from <bruteforce>",
     "block in quick from <ai_blocked>",
 ];
+
+/// The filter hook the root overload blocks follow (see
+/// [`ROOT_OVERLOAD_BLOCKS`]).
+pub const OVERLOAD_BLOCKS_AFTER: &str = HA;
 
 /// Rate-limit anchor derived from a filter anchor.
 pub fn ratelimit_anchor(filter_anchor: &str) -> String {

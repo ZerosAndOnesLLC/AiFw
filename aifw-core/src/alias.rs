@@ -88,6 +88,7 @@ impl AliasEngine {
     /// 1-31 alphanumeric/`_`/`-` chars or is reserved (`bruteforce`,
     /// `ai_blocked`).
     pub async fn add(&self, alias: Alias) -> Result<Alias> {
+        self.refuse_overload_table_name(&alias.name).await?;
         Self::insert_on(&self.pool, &alias).await?;
 
         if alias.enabled {
@@ -122,6 +123,7 @@ impl AliasEngine {
     /// exist, or validation on a bad name.
     pub async fn update(&self, alias: Alias) -> Result<Alias> {
         Self::validate_name(&alias.name)?;
+        self.refuse_overload_table_name(&alias.name).await?;
         let entries_json = serde_json::to_string(&alias.entries)
             .map_err(|e| AifwError::Validation(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
@@ -262,6 +264,33 @@ impl AliasEngine {
             }
         }
         Ok(())
+    }
+
+    /// Refuse an alias named like a rate limit's overload table (#776
+    /// review): that table is declared inside the filter anchor, where it
+    /// would shadow the alias's own table for every filter rule.
+    async fn refuse_overload_table_name(&self, name: &str) -> Result<()> {
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rate_limit_rules'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AifwError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Ok(());
+        }
+        let used: Option<(String,)> =
+            sqlx::query_as("SELECT name FROM rate_limit_rules WHERE overload_table = ?1 LIMIT 1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AifwError::Database(e.to_string()))?;
+        match used {
+            Some((rl,)) => Err(AifwError::Validation(format!(
+                "'{name}' is the overload table of rate limit '{rl}'; pick another alias name"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Validate an alias name: 1-31 alphanumeric/`_`/`-` chars, not

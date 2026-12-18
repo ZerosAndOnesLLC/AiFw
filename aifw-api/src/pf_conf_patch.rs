@@ -94,42 +94,48 @@ pub fn patch_pf_conf(content: &str) -> Option<String> {
     }
 
     changed |= reorder_filter_hooks(&mut out);
-    changed |= hoist_overload_blocks(&mut out);
+    changed |= place_overload_blocks(&mut out);
 
     changed.then(|| out.join("\n") + "\n")
 }
 
-/// Move the root `<bruteforce>` / `<ai_blocked>` blocks
-/// ([`anchors::ROOT_OVERLOAD_BLOCKS`]) that sit after the first AiFw filter
-/// hook to just before it (#736). Files written before #736 have them after
-/// every anchor, where the anchors' `quick` rules have already decided the
-/// packet. Returns whether anything moved.
-fn hoist_overload_blocks(lines: &mut Vec<String>) -> bool {
-    let is_filter_hook = |l: &str| {
-        let t = l.trim();
-        anchors::FILTER_HOOKS.iter().any(|a| t == hook(a))
-    };
-    let Some(first_hook) = lines.iter().position(|l| is_filter_hook(l)) else {
+/// Put the root `<bruteforce>` / `<ai_blocked>` blocks
+/// ([`anchors::ROOT_OVERLOAD_BLOCKS`]) directly after the
+/// [`anchors::OVERLOAD_BLOCKS_AFTER`] (HA) hook, or before the first filter
+/// hook when there is none (#736, #776 review). Files written before #736
+/// have them after every anchor, where the anchors' `quick` rules have
+/// already decided the packet. Runs after the hooks are reordered.
+/// Returns whether anything moved.
+fn place_overload_blocks(lines: &mut Vec<String>) -> bool {
+    let is_block = |l: &str| anchors::ROOT_OVERLOAD_BLOCKS.contains(&l.trim());
+    if !lines.iter().any(|l| is_block(l)) {
         return false;
-    };
-    let late: Vec<usize> = lines
+    }
+    let before = lines.clone();
+    let blocks: Vec<String> = anchors::ROOT_OVERLOAD_BLOCKS
         .iter()
-        .enumerate()
-        .skip(first_hook)
-        .filter(|(_, l)| anchors::ROOT_OVERLOAD_BLOCKS.contains(&l.trim()))
-        .map(|(i, _)| i)
+        .filter(|b| lines.iter().any(|l| l.trim() == **b))
+        .map(|b| (*b).to_string())
         .collect();
-    if late.is_empty() {
+    lines.retain(|l| !is_block(l));
+
+    let after_ha = lines
+        .iter()
+        .position(|l| l.trim() == hook(anchors::OVERLOAD_BLOCKS_AFTER))
+        .map(|i| i + 1);
+    let first_filter_hook = || {
+        lines
+            .iter()
+            .position(|l| anchors::FILTER_HOOKS.iter().any(|a| l.trim() == hook(a)))
+    };
+    let Some(at) = after_ha.or_else(first_filter_hook) else {
+        *lines = before;
         return false;
+    };
+    for (k, rule) in blocks.into_iter().enumerate() {
+        lines.insert(at + k, rule);
     }
-    let moved: Vec<String> = late.iter().map(|&i| lines[i].clone()).collect();
-    for &i in late.iter().rev() {
-        lines.remove(i);
-    }
-    for (k, rule) in moved.into_iter().enumerate() {
-        lines.insert(first_hook + k, rule);
-    }
-    true
+    *lines != before
 }
 
 /// Put the known AiFw filter hooks in `lines` into [`anchors::FILTER_HOOKS`]
@@ -284,11 +290,10 @@ mod tests {
         let want: Vec<String> = anchors::FILTER_HOOKS.iter().map(|a| hook(a)).collect();
         assert_eq!(hook_order(&patched), want);
         let pos = |needle: &str| patched.find(needle).unwrap();
-        let first_hook = pos("anchor \"aifw-plugins\"");
         for rule in anchors::ROOT_OVERLOAD_BLOCKS {
             assert!(
-                pos(rule) < first_hook,
-                "{rule} must precede the filter hooks"
+                pos("anchor \"aifw-ha\"") < pos(rule) && pos(rule) < pos("anchor \"aifw-pbr\""),
+                "{rule} must sit between the HA hook and multi-WAN"
             );
             assert_eq!(patched.matches(rule).count(), 1, "{rule} duplicated");
         }
@@ -297,6 +302,18 @@ mod tests {
         assert_eq!(patched.lines().count(), old.lines().count());
         // Idempotent.
         assert_eq!(patch_pf_conf(&patched), None);
+    }
+
+    /// A file already laid out as aifw-setup writes it, blocks included,
+    /// is left alone.
+    #[test]
+    fn current_file_with_overload_blocks_is_left_alone() {
+        let mut s = current();
+        let ha = hook(anchors::OVERLOAD_BLOCKS_AFTER);
+        let blocks = anchors::ROOT_OVERLOAD_BLOCKS.join("\n");
+        s = s.replace(&format!("{ha}\n"), &format!("{ha}\n{blocks}\n"));
+        assert!(s.contains("block in quick from <ai_blocked>"));
+        assert_eq!(patch_pf_conf(&s), None);
     }
 
     #[test]

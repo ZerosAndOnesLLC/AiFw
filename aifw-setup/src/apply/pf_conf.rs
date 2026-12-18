@@ -91,21 +91,21 @@ pub fn generate_pf_conf(config: &SetupConfig) -> String {
     );
     lines.push(String::new());
 
-    // Block overloaded / AI-flagged sources ahead of every filter anchor:
-    // the anchors decide packets with `quick` rules, so anything after
-    // them never matches (#736).
-    lines.push("# Overload block rules".to_string());
-    for rule in aifw_common::anchors::ROOT_OVERLOAD_BLOCKS {
-        lines.push((*rule).to_string());
-    }
-    lines.push(String::new());
-
     lines.push("# AiFw filter anchors".to_string());
     // Order comes from aifw_common::anchors::FILTER_HOOKS: block-only
     // anchors (plugins, geo-IP) first, then multi-WAN so policy-routing
     // decisions (route-to / rtable) are set before general filtering.
     for anchor in aifw_common::anchors::FILTER_HOOKS {
         lines.push(format!("anchor \"{anchor}\""));
+        if *anchor == aifw_common::anchors::OVERLOAD_BLOCKS_AFTER {
+            // Block overloaded / AI-flagged sources ahead of multi-WAN and
+            // the filter (#736) — anything after their `quick` rules never
+            // matches — but after the HA passes, so a false positive can't
+            // cut CARP / pfsync between cluster peers (#776 review).
+            for rule in aifw_common::anchors::ROOT_OVERLOAD_BLOCKS {
+                lines.push((*rule).to_string());
+            }
+        }
     }
     lines.push(String::new());
 

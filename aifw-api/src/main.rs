@@ -1334,6 +1334,29 @@ async fn ensure_rc_services_enabled(pool: &SqlitePool) {
 #[cfg(not(target_os = "freebsd"))]
 async fn ensure_rc_services_enabled(_pool: &SqlitePool) {}
 
+/// Flush the legacy rate-limit anchor (see [`ensure_pf_hooks`]). Logged, not
+/// fatal: on a box without pf (dev host) there is nothing to clear.
+async fn clear_legacy_ratelimit_anchor() {
+    let anchor = aifw_common::anchors::RATELIMIT;
+    match tokio::process::Command::new("/usr/local/bin/sudo")
+        .args(["/sbin/pfctl", "-a", anchor, "-Fr"])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {
+            tracing::debug!(anchor, "legacy rate-limit anchor cleared");
+        }
+        Ok(o) => tracing::warn!(
+            anchor,
+            stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+            "could not clear the legacy rate-limit anchor"
+        ),
+        Err(e) => {
+            tracing::warn!(anchor, error = %e, "could not run pfctl to clear the legacy rate-limit anchor")
+        }
+    }
+}
+
 /// Ensure AiFw anchor hooks in /usr/local/etc/aifw/pf.conf.aifw are present
 /// and in evaluation order.
 ///
@@ -1344,6 +1367,15 @@ async fn ensure_rc_services_enabled(_pool: &SqlitePool) {}
 /// **only if** `pfctl -nf` validates it first; otherwise the original file
 /// is left untouched with a loud warning.
 async fn ensure_pf_hooks() {
+    // Rate limits load inside the filter anchor since #736; the legacy
+    // `aifw-ratelimit` anchor must always be empty. Releases before that
+    // left standalone `pass in quick … max-src-conn` rules in it, and pf
+    // keeps an anchor's rules across a pf.conf reload. Once the hooks below
+    // move `aifw-ratelimit` ahead of `aifw`, such a leftover rule would
+    // pass traffic the operator's filter blocks — so empty it first, on
+    // every start, before anything is reordered.
+    clear_legacy_ratelimit_anchor().await;
+
     let pf_path = "/usr/local/etc/aifw/pf.conf.aifw";
     let Ok(content) = tokio::fs::read_to_string(pf_path).await else {
         return;

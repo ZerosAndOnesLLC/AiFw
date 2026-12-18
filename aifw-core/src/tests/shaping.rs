@@ -257,3 +257,110 @@ async fn test_ratelimit_apply_rides_on_filter_pass_rules() {
             .any(|l| l.starts_with("pass") && l.contains("port 53"))
     );
 }
+
+fn host_alias(name: &str) -> aifw_common::Alias {
+    let now = chrono::Utc::now();
+    aifw_common::Alias {
+        id: uuid::Uuid::new_v4(),
+        name: name.to_string(),
+        alias_type: aifw_common::AliasType::Host,
+        entries: vec!["198.51.100.7".into()],
+        description: None,
+        enabled: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// #776 review: a rate-limit row pfctl would reject (bad name) or one whose
+/// overload table shadows an alias is skipped; the filter anchor still
+/// loads with everything else.
+#[tokio::test]
+async fn bad_or_colliding_rate_limits_are_skipped_not_fatal() {
+    let db = Database::new_in_memory().await.unwrap();
+    let mock = Arc::new(aifw_pf::PfMock::new());
+    let pf: Arc<dyn PfBackend> = mock.clone();
+    let shaping = crate::shaping::ShapingEngine::new(db.pool().clone(), pf.clone());
+    shaping.migrate().await.unwrap();
+    let aliases = crate::alias::AliasEngine::new(db.pool().clone(), pf.clone());
+    aliases.migrate().await.unwrap();
+    let rules = RuleEngine::new(db.pool().clone(), pf);
+
+    shaping
+        .add_rate_limit(RateLimitRule::new(
+            "good".into(),
+            Protocol::Tcp,
+            5,
+            30,
+            "goodtbl".into(),
+        ))
+        .await
+        .unwrap();
+    aliases.add(host_alias("attackers")).await.unwrap();
+    // Written straight to the DB, as an older release or a restore could.
+    for (name, table) in [("bad \"name\"", "badtbl"), ("collides", "attackers")] {
+        let r = RateLimitRule::new(name.into(), Protocol::Tcp, 5, 30, table.into());
+        sqlx::query(
+            "INSERT INTO rate_limit_rules (id, name, interface, protocol, src_addr, dst_addr, \
+             dst_port_start, dst_port_end, max_connections, window_secs, overload_table, \
+             flush_states, status, created_at, updated_at) \
+             VALUES (?1, ?2, NULL, 'tcp', 'any', 'any', NULL, NULL, 5, 30, ?3, 1, 'active', ?4, ?4)",
+        )
+        .bind(r.id.to_string())
+        .bind(name)
+        .bind(table)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    rules.apply_rules().await.unwrap();
+    let got = mock.get_rules("aifw").await.unwrap();
+    assert!(
+        got.iter().any(|l| l == "table <goodtbl> persist"),
+        "{got:#?}"
+    );
+    assert!(
+        !got.iter()
+            .any(|l| l.contains("badtbl") || l.contains("<attackers>")),
+        "{got:#?}"
+    );
+}
+
+/// #776 review: alias names and overload tables can't collide, either way.
+#[tokio::test]
+async fn alias_and_overload_table_names_cannot_collide() {
+    let db = Database::new_in_memory().await.unwrap();
+    let pf: Arc<dyn PfBackend> = Arc::new(aifw_pf::PfMock::new());
+    let shaping = crate::shaping::ShapingEngine::new(db.pool().clone(), pf.clone());
+    shaping.migrate().await.unwrap();
+    let aliases = crate::alias::AliasEngine::new(db.pool().clone(), pf);
+    aliases.migrate().await.unwrap();
+
+    aliases.add(host_alias("admins")).await.unwrap();
+    let err = shaping
+        .add_rate_limit(RateLimitRule::new(
+            "x".into(),
+            Protocol::Tcp,
+            5,
+            30,
+            "admins".into(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("alias"), "{err}");
+
+    shaping
+        .add_rate_limit(RateLimitRule::new(
+            "ssh".into(),
+            Protocol::Tcp,
+            5,
+            30,
+            "sshflood".into(),
+        ))
+        .await
+        .unwrap();
+    let err = aliases.add(host_alias("sshflood")).await.unwrap_err();
+    assert!(err.to_string().contains("overload table"), "{err}");
+}

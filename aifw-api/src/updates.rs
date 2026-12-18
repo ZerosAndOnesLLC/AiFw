@@ -673,7 +673,7 @@ pub async fn start_os_upgrade(
         }
         // Phase 2: first `install` pass writes the new kernel; the rest
         // waits for a reboot.
-        match aifw_core::sudo::freebsd_update("install", &[]).await {
+        match aifw_core::sudo::freebsd_update("install", &["--release-upgrade"]).await {
             Ok(o) if o.status.success() => {
                 let detail = format!(
                     "kernel for {} installed — reboot to continue; the remaining install runs automatically after boot",
@@ -875,7 +875,7 @@ pub async fn resume_os_upgrade(pool: SqlitePool) {
 async fn finalize_os_upgrade(pool: SqlitePool, mut job: OsUpgradeState) {
     let _op = OS_UPDATE_OP.lock().await;
     for pass in 1..=3u32 {
-        match aifw_core::sudo::freebsd_update("install", &[]).await {
+        match aifw_core::sudo::freebsd_update("install", &["--release-upgrade"]).await {
             Ok(o) if o.status.success() => {
                 tracing::info!(pass, "os upgrade: install pass complete");
             }

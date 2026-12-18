@@ -151,3 +151,29 @@ async fn test_ha_apply_rules() {
     assert!(rules.iter().any(|r| r.contains("proto carp")));
     assert!(rules.iter().any(|r| r.contains("proto pfsync")));
 }
+
+/// #776 review: the HA anchor is evaluated ahead of the operator filter, so
+/// its passes must be scoped to the HA interfaces — never every interface.
+#[test]
+fn ha_passes_are_interface_scoped() {
+    let vip = CarpVip::new(
+        7,
+        "192.0.2.10".parse().unwrap(),
+        24,
+        Interface("vtnet1".into()),
+        "pw".into(),
+    );
+    assert_eq!(
+        vip.to_pf_rules(),
+        vec!["pass quick on vtnet1 proto carp keep state label \"carp-vhid-7\"".to_string()]
+    );
+
+    let mut sync = aifw_common::PfsyncConfig::new(Interface("vtnet2".into()));
+    sync.enabled = true;
+    sync.sync_peer = Some("10.9.9.2".parse().unwrap());
+    let rules = sync.to_pf_rules();
+    assert!(!rules.is_empty());
+    for r in &rules {
+        assert!(r.starts_with("pass quick on vtnet2 proto pfsync"), "{r}");
+    }
+}

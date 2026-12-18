@@ -161,11 +161,14 @@ impl CarpVip {
         }
     }
 
-    /// Generate pf rules to allow CARP protocol traffic
+    /// Generate pf rules to allow CARP protocol traffic. Scoped to the
+    /// VIP's interface (#776 review): the HA anchor is evaluated ahead of
+    /// the operator's filter, so an unscoped pass would admit CARP on every
+    /// interface — WAN included — with no way to block it.
     pub fn to_pf_rules(&self) -> Vec<String> {
         vec![format!(
-            "pass quick proto carp keep state label \"carp-vhid-{}\"",
-            self.vhid
+            "pass quick on {} proto carp keep state label \"carp-vhid-{}\"",
+            self.interface, self.vhid
         )]
     }
 }
@@ -241,8 +244,8 @@ impl PfsyncConfig {
         )];
         if let Some(ref peer) = self.sync_peer {
             rules.push(format!(
-                "pass quick proto pfsync from {} keep state label \"pfsync-peer\"",
-                peer
+                "pass quick on {} proto pfsync from {} keep state label \"pfsync-peer\"",
+                self.sync_interface, peer
             ));
         }
         rules

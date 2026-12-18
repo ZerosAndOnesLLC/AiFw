@@ -6,7 +6,14 @@
 #
 #   - updatesready             — exit code reflects whether updates pending
 #   - fetch [--not-running-from-cron]
-#   - install                  — apply downloaded updates
+#   - install [--release-upgrade]
+#                              — apply downloaded updates. A plain install
+#                                is a patch install and is refused when it
+#                                would delete base-system files (#776);
+#                                --release-upgrade (only the release-upgrade
+#                                flow passes it) skips that check, because
+#                                the last pass of a release upgrade
+#                                legitimately removes old shared libraries
 #   - upgrade -r X.Y-RELEASE   — release upgrade to a NEWER official
 #                                release only (#613); runs non-interactive
 #                                (yes-piped, PAGER=cat) so config-merge
@@ -43,7 +50,9 @@ LOCK=/var/run/aifw-freebsd-update.lock
 case "$ACTION" in
     fetch|install|upgrade|repair-base|reset)
         if [ "${AIFW_FBU_LOCKED:-}" != 1 ]; then
-            exec /usr/bin/env AIFW_FBU_LOCKED=1 /usr/bin/lockf -k -t 3600 "$LOCK" "$0" "$ACTION" "$@"
+            # -T: a SIGTERM to lockf is forwarded to freebsd-update, so the
+            # lock is never released while the command keeps running.
+            exec /usr/bin/env AIFW_FBU_LOCKED=1 /usr/bin/lockf -T -k -t 3600 "$LOCK" "$0" "$ACTION" "$@"
         fi
         ;;
 esac
@@ -52,8 +61,9 @@ esac
 # (#776). A security/errata patch replaces files; it never removes
 # /bin/sleep. When the staged install would, the staged state is broken
 # (interrupted or interleaved fetch), so stop before anything is touched.
-# Release upgrades (staged target release differs from the running
-# userland) legitimately drop old libraries and are left alone.
+# Release upgrades pass --release-upgrade and skip this: their last
+# install pass runs once the userland is already the target release and
+# legitimately removes old shared libraries.
 guard_patch_install() {
     workdir=/var/db/freebsd-update
     bdhash=$(echo / | /sbin/sha256 -q)
@@ -112,11 +122,14 @@ case "$ACTION" in
         esac
         ;;
     install)
-        if [ $# -ne 0 ]; then
-            echo "aifw-sudo-freebsd-update: 'install' takes no extra args" >&2
-            exit 1
-        fi
-        guard_patch_install || exit 1
+        case "$*" in
+            "") guard_patch_install || exit 1 ;;
+            --release-upgrade) ;;
+            *)
+                echo "aifw-sudo-freebsd-update: 'install' takes only --release-upgrade" >&2
+                exit 1
+                ;;
+        esac
         exec /usr/sbin/freebsd-update install
         ;;
     upgrade)

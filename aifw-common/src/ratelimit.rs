@@ -398,6 +398,56 @@ impl RateLimitRule {
         }
     }
 
+    /// Check the fields that are written into pf rules (#776 review). A
+    /// bad value here would make pfctl reject the whole filter anchor, so
+    /// it is refused on the way in rather than discovered at load time:
+    /// - `name` (used in `label "ratelimit-<name>"` / `"overload-<name>"`):
+    ///   1-40 of `A-Z a-z 0-9 _ . -`, keeping the label under pf's limit;
+    /// - `overload_table`: 1-31 of `A-Z a-z 0-9 _ -` starting with a letter
+    ///   (pf table names are at most 31 characters), not `ai_blocked`;
+    /// - limits above zero;
+    /// - a protocol that includes TCP: pf's `max-src-conn` and
+    ///   `max-src-conn-rate` only count TCP connections.
+    pub fn validate(&self) -> Result<(), String> {
+        let name_ok = !self.name.is_empty()
+            && self.name.len() <= 40
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !name_ok {
+            return Err("name must be 1-40 characters of letters, digits, '_', '.' or '-'".into());
+        }
+        let t = &self.overload_table;
+        let table_ok = !t.is_empty()
+            && t.len() <= 31
+            && t.starts_with(|c: char| c.is_ascii_alphabetic())
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !table_ok {
+            return Err("overload table must be 1-31 characters of letters, digits, '_' or '-', starting with a letter".into());
+        }
+        if t == "ai_blocked" {
+            return Err("overload table 'ai_blocked' is reserved for the AI responder".into());
+        }
+        if self.max_connections == 0 {
+            return Err("max_connections must be > 0".into());
+        }
+        if self.window_secs == 0 {
+            return Err("window_secs must be > 0".into());
+        }
+        if !matches!(
+            self.protocol,
+            Protocol::Tcp | Protocol::TcpUdp | Protocol::Any
+        ) {
+            return Err(format!(
+                "rate limits count TCP connections only; protocol {} can't be limited",
+                self.protocol
+            ));
+        }
+        Ok(())
+    }
+
     /// pf state options that enforce this limit, for the inside of a
     /// `keep state (…)` clause, e.g.
     /// `max-src-conn 5, max-src-conn-rate 5/30, overload <bruteforce> flush global`.
@@ -447,13 +497,13 @@ impl RateLimitRule {
             (Some(a), Some(b)) if a == b => Some(a.clone()),
             _ => return Err("different interface"),
         };
-        let protocol = match (rule.protocol, self.protocol) {
-            (Protocol::Any, p) | (p, Protocol::Any) => p,
-            (a, b) if a == b => a,
-            (Protocol::TcpUdp, p @ (Protocol::Tcp | Protocol::Udp))
-            | (p @ (Protocol::Tcp | Protocol::Udp), Protocol::TcpUdp) => p,
-            _ => return Err("different protocol"),
-        };
+        // pf's connection limits only count TCP, so the limited rule is
+        // always the TCP part of the overlap (#776 review).
+        let tcp = |p: Protocol| matches!(p, Protocol::Tcp | Protocol::TcpUdp | Protocol::Any);
+        if !tcp(rule.protocol) || !tcp(self.protocol) {
+            return Err("no TCP in the overlap (rate limits count TCP connections only)");
+        }
+        let protocol = Protocol::Tcp;
         let src_addr = intersect_addr(&rule.rule_match.src_addr, rule.src_invert, &self.src_addr)?;
         let dst_addr = intersect_addr(&rule.rule_match.dst_addr, rule.dst_invert, &self.dst_addr)?;
         let dst_port = match (rule.rule_match.dst_port.clone(), self.dst_port.clone()) {
