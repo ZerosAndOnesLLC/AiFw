@@ -207,6 +207,16 @@ impl ShapingEngine {
     /// `max_connections` or `window_secs` is 0 or the overload table name
     /// is empty. pf isn't touched until [`Self::apply_rate_limits`]
     pub async fn add_rate_limit(&self, rule: RateLimitRule) -> Result<RateLimitRule> {
+        rule.validate().map_err(AifwError::Validation)?;
+        if alias_names(&self.pool)
+            .await?
+            .contains(&rule.overload_table)
+        {
+            return Err(AifwError::Validation(format!(
+                "overload table '{}' has the same name as an alias; pick another name",
+                rule.overload_table
+            )));
+        }
         Self::insert_rate_limit_on(&self.pool, &rule).await?;
         tracing::info!(id = %rule.id, name = %rule.name, "rate limit rule added");
         Ok(rule)
@@ -270,10 +280,35 @@ impl ShapingEngine {
         )))
         .fetch_all(pool)
         .await?;
-        rows.into_iter()
-            .map(|r| r.into_rate_limit())
-            .filter(|r| !matches!(r, Ok(rl) if rl.status != RateLimitStatus::Active))
-            .collect()
+        // One unreadable or invalid row must not break the whole filter
+        // anchor (#776 review): skip it, loudly. Same for an overload table
+        // that shares an alias's name — declared inside the filter anchor
+        // it would shadow the alias's table for every filter rule.
+        let aliases = alias_names(pool).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rl = match row.into_rate_limit() {
+                Ok(rl) => rl,
+                Err(e) => {
+                    tracing::warn!(error = %e, "rate limit row unreadable; skipped");
+                    continue;
+                }
+            };
+            if rl.status != RateLimitStatus::Active {
+                continue;
+            }
+            if let Err(e) = rl.validate() {
+                tracing::warn!(rate_limit = %rl.name, error = %e, "invalid rate limit skipped");
+                continue;
+            }
+            if aliases.contains(&rl.overload_table) {
+                tracing::warn!(rate_limit = %rl.name, table = %rl.overload_table,
+                    "rate limit skipped: its overload table has the same name as an alias");
+                continue;
+            }
+            out.push(rl);
+        }
+        Ok(out)
     }
 
     // --- DB helpers ---
@@ -331,19 +366,7 @@ impl ShapingEngine {
     where
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
-        if r.max_connections == 0 {
-            return Err(AifwError::Validation(
-                "max_connections must be > 0".to_string(),
-            ));
-        }
-        if r.window_secs == 0 {
-            return Err(AifwError::Validation("window_secs must be > 0".to_string()));
-        }
-        if r.overload_table.is_empty() {
-            return Err(AifwError::Validation(
-                "overload_table name required".to_string(),
-            ));
-        }
+        r.validate().map_err(AifwError::Validation)?;
         sqlx::query(
             r#"
             INSERT INTO rate_limit_rules (id, name, interface, protocol, src_addr, dst_addr,
@@ -563,6 +586,20 @@ impl RateLimitRow {
                 .with_timezone(&Utc),
         })
     }
+}
+
+/// Names of every alias (empty when the alias table doesn't exist yet).
+async fn alias_names(pool: &SqlitePool) -> Result<Vec<String>> {
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'aliases'")
+            .fetch_optional(pool)
+            .await?;
+    if exists.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar::<_, String>("SELECT name FROM aliases")
+        .fetch_all(pool)
+        .await?)
 }
 
 #[cfg(test)]

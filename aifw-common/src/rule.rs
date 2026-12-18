@@ -473,21 +473,24 @@ impl Rule {
         let state_str = self.state_options.tracking.to_string();
         if !state_str.is_empty() && self.action == Action::Pass {
             let mut state_part = state_str;
+            // pf takes ONE parenthesized, comma-separated option list after
+            // the state keyword; a second `(...)` group is a syntax error
+            // that rejects the whole anchor (#776 review).
             let opts: Vec<String> = self
                 .state_options
                 .policy
                 .iter()
                 .map(|p| p.to_string())
+                .chain(
+                    self.state_options
+                        .adaptive_timeouts
+                        .as_ref()
+                        .map(|a| format!("adaptive.start {}, adaptive.end {}", a.start, a.end)),
+                )
                 .chain(state_limits.map(str::to_string))
                 .collect();
             if !opts.is_empty() {
                 state_part.push_str(&format!(" ({})", opts.join(", ")));
-            }
-            if let Some(ref adaptive) = self.state_options.adaptive_timeouts {
-                state_part.push_str(&format!(
-                    " (adaptive.start {}, adaptive.end {})",
-                    adaptive.start, adaptive.end
-                ));
             }
             parts.push(state_part);
         }

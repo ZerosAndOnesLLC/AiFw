@@ -108,13 +108,16 @@ const NON_PUBLIC_V4: &[([u8; 4], u8)] = &[
 ];
 
 /// Non-public IPv6 space: unspecified, loopback, IPv4-mapped, NAT64,
-/// discard, documentation, ULA, link-local, multicast.
+/// discard, Teredo and 6to4 (both embed an IPv4 address, so they can reach
+/// private v4 space), documentation, ULA, link-local, multicast.
 const NON_PUBLIC_V6: &[([u16; 8], u8)] = &[
     ([0, 0, 0, 0, 0, 0, 0, 0], 128),
     ([0, 0, 0, 0, 0, 0, 0, 1], 128),
     ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),
     ([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96),
     ([0x100, 0, 0, 0, 0, 0, 0, 0], 64),
+    ([0x2001, 0, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),
     ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),
     ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
     ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
@@ -164,43 +167,22 @@ fn ensure_public(ip: IpAddr) -> Result<(), String> {
     }
 }
 
+/// One source of truth with [`is_public_prefix`] (#776 review: the two used
+/// to be separate lists and drifted — NAT64, discard, 192.0.0.0/24 and most
+/// of 0.0.0.0/8 slipped through here). IPv4-compatible / -mapped IPv6
+/// addresses fold back to the IPv4 check.
 fn is_blocked(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || v4.is_documentation()
-                // Carrier-grade NAT 100.64.0.0/10
-                || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
-                // Benchmark 198.18.0.0/15
-                || (o[0] == 198 && (o[1] & 0xfe) == 18)
-                // Reserved 240.0.0.0/4
-                || o[0] >= 240
-        }
         IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_multicast() || v6.is_unspecified() {
-                return true;
-            }
-            let s = v6.segments();
-            // Link-local fe80::/10
-            if (s[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // Unique local fc00::/7
-            if (s[0] & 0xfe00) == 0xfc00 {
-                return true;
-            }
-            // IPv4-mapped / 4-in-6 tunnel addresses — fold back to v4 check.
             if let Some(v4) = v6.to_ipv4() {
-                return is_blocked(IpAddr::V4(v4));
+                // `::` and `::1` are "IPv4-compatible" to std; keep them v6.
+                if !v6.is_unspecified() && !v6.is_loopback() {
+                    return is_blocked(IpAddr::V4(v4));
+                }
             }
-            false
+            !is_public_prefix(ip, 128)
         }
+        IpAddr::V4(_) => !is_public_prefix(ip, 32),
     }
 }
 
@@ -223,6 +205,31 @@ mod tests {
         assert!(!p("fd00::", 8));
         assert!(!p("2001:db8::1", 128));
         assert!(!p("::ffff:10.0.0.1", 128));
+    }
+
+    #[test]
+    fn blocks_the_ranges_that_used_to_slip_through() {
+        for a in [
+            "0.1.2.3",
+            "192.0.0.8",
+            "64:ff9b::a00:1",
+            "100::1",
+            "2002:a00:1::1",
+            "2001:0:4136:e378::1",
+            "::ffff:192.168.1.1",
+            "::",
+            "::1",
+        ] {
+            assert!(is_blocked(a.parse().unwrap()), "{a} must be blocked");
+        }
+        for a in [
+            "1.1.1.1",
+            "8.8.4.4",
+            "2606:4700:4700::1111",
+            "2a00:1450:4001::1",
+        ] {
+            assert!(!is_blocked(a.parse().unwrap()), "{a} must be allowed");
+        }
     }
 
     #[test]

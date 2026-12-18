@@ -49,13 +49,28 @@ heal_one()
 # would start another copy of everything until memory runs out. Check
 # them every pass: when any is missing, exit instead of healing, and let
 # daemon(8) (-R 5) bring the watchdog back to check again.
+#
+# daemon(8) restarts us every 5 s while the base stays broken, so the error
+# is logged at most once an hour (BROKEN_MARK holds the time of the last
+# report) instead of ~17k lines a day.
+BROKEN_MARK=/var/run/aifw-watchdog.base-broken
 require_base_tools() {
     for tool in /bin/sleep /bin/ps /bin/pgrep /bin/pkill; do
         if [ ! -x "$tool" ]; then
-            log "ERROR $tool is missing: base system damaged; not touching services (repair base, then restart aifw_watchdog)"
+            now=$(date +%s 2>/dev/null || echo 0)
+            last=$(cat "$BROKEN_MARK" 2>/dev/null || echo 0)
+            case "$last" in ''|*[!0-9]*) last=0 ;; esac
+            if [ "$now" -eq 0 ] || [ $((now - last)) -ge 3600 ]; then
+                log "ERROR $tool is missing: base system damaged; not touching services (repair base, then restart aifw_watchdog)"
+                echo "$now" > "$BROKEN_MARK" 2>/dev/null
+            fi
             exit 1
         fi
     done
+    if [ -e "$BROKEN_MARK" ]; then
+        rm -f "$BROKEN_MARK"
+        log "base system tools present again; resuming"
+    fi
 }
 
 require_base_tools

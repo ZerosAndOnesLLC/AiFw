@@ -196,19 +196,24 @@ pub async fn wg(
 /// `aifw-sudo-freebsd-update` helper.
 ///
 /// The helper restricts `action` to `updatesready` / `fetch` / `install`
-/// and validates the small set of allowed args per action (currently
-/// just `--not-running-from-cron` for `fetch`). Returns the raw
-/// `Output` so callers can branch on `status.success()` and surface
-/// `stderr`/`stdout` themselves.
+/// and validates the small set of allowed args per action
+/// (`--not-running-from-cron` for `fetch`, `--release-upgrade` for
+/// `install`). Returns the raw `Output` so callers can branch on
+/// `status.success()` and surface `stderr`/`stdout` themselves.
+///
+/// No broad-grant fallback (#776 review): the helper serializes every
+/// freebsd-update operation and guards patch installs, and a direct
+/// `freebsd-update` call would bypass both.
 pub async fn freebsd_update(
     action: &str,
     extra_args: &[&str],
 ) -> std::io::Result<std::process::Output> {
-    let mut narrow: Vec<&str> = vec![HELPER_FREEBSD_UPDATE, action];
-    narrow.extend_from_slice(extra_args);
-    let mut fallback: Vec<&str> = vec!["/usr/sbin/freebsd-update", action];
-    fallback.extend_from_slice(extra_args);
-    sudo_with_fallback(&narrow, &fallback).await
+    Command::new(SUDO)
+        .arg(HELPER_FREEBSD_UPDATE)
+        .arg(action)
+        .args(extra_args)
+        .output()
+        .await
 }
 
 /// Start a FreeBSD *release* upgrade (`freebsd-update -r X.Y-RELEASE

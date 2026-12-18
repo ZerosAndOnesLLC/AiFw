@@ -735,17 +735,50 @@ mod tests {
         assert!(from_net.limit_pass_rule(&neg).is_err());
     }
 
-    /// A port needs tcp/udp in pf; an intersection that would emit a port
-    /// with `proto any` (an anchor-breaking load error) is refused.
+    /// pf's connection limits only count TCP (#776 review): the limited
+    /// rule is always the TCP part of the overlap, so `proto any` + a port
+    /// becomes a valid TCP rule, and a UDP-only pass rule gets no limit.
     #[test]
-    fn test_rate_limit_refuses_port_without_proto() {
+    fn test_rate_limit_only_limits_tcp() {
         let mut any_port = RateLimitRule::new("x".into(), Protocol::Any, 5, 30, "t".into());
         any_port.dst_port = Some(PortRange { start: 22, end: 22 });
+        let limited = any_port
+            .limit_pass_rule(&pass_rule(Protocol::Any, None))
+            .unwrap();
+        assert_eq!(limited.protocol, Protocol::Tcp);
         assert!(
             any_port
-                .limit_pass_rule(&pass_rule(Protocol::Any, None))
+                .limit_pass_rule(&pass_rule(Protocol::Udp, None))
                 .is_err()
         );
+        assert!(
+            ssh_limit()
+                .limit_pass_rule(&pass_rule(Protocol::Icmp, None))
+                .is_err()
+        );
+    }
+
+    /// Names end up in pf labels and table declarations: anything pfctl
+    /// would reject is refused up front (#776 review).
+    #[test]
+    fn test_rate_limit_validation() {
+        assert!(ssh_limit().validate().is_ok());
+        let bad = |f: &dyn Fn(&mut RateLimitRule)| {
+            let mut r = ssh_limit();
+            f(&mut r);
+            r.validate().is_err()
+        };
+        assert!(bad(&|r| r.name = "ssh \"limit\"".into()));
+        assert!(bad(&|r| r.name = "n".repeat(41)));
+        assert!(bad(&|r| r.name.clear()));
+        assert!(bad(&|r| r.overload_table = "t".repeat(32)));
+        assert!(bad(&|r| r.overload_table = "two words".into()));
+        assert!(bad(&|r| r.overload_table = "1table".into()));
+        assert!(bad(&|r| r.overload_table = "ai_blocked".into()));
+        assert!(bad(&|r| r.max_connections = 0));
+        assert!(bad(&|r| r.window_secs = 0));
+        assert!(bad(&|r| r.protocol = Protocol::Udp));
+        assert!(!bad(&|r| r.protocol = Protocol::TcpUdp));
     }
 
     /// Address families must agree with the pass rule's `inet`/`inet6`.
@@ -756,6 +789,25 @@ mod tests {
         let mut v4_src = ssh_limit();
         v4_src.src_addr = Address::Single(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
         assert!(v4_src.limit_pass_rule(&v6_rule).is_err());
+    }
+
+    /// Policy, adaptive timeouts and a limit all share one option list.
+    #[test]
+    fn test_state_options_render_as_one_list() {
+        let mut rule = pass_rule(Protocol::Tcp, Some(PortRange { start: 22, end: 22 }));
+        rule.state_options.policy = Some(StatePolicy::IfBound);
+        rule.state_options.adaptive_timeouts = Some(AdaptiveTimeouts {
+            start: 6000,
+            end: 12000,
+        });
+        let pf = rule.to_pf_rule_limited("aifw", None, Some("max-src-conn 5"));
+        assert!(
+            pf.contains(
+                "keep state (if-bound, adaptive.start 6000, adaptive.end 12000, max-src-conn 5)"
+            ),
+            "{pf}"
+        );
+        assert_eq!(pf.matches('(').count(), 1, "{pf}");
     }
 
     /// The state policy and the limit share one option list.

@@ -283,7 +283,7 @@ pub async fn update_os_upgrade(target: &str, yes: bool) -> anyhow::Result<()> {
         );
     }
     println!("Release staged. Installing the new kernel...");
-    let install = aifw_core::sudo::freebsd_update("install", &[]).await?;
+    let install = aifw_core::sudo::freebsd_update("install", &["--release-upgrade"]).await?;
     if !install.status.success() {
         anyhow::bail!(
             "kernel install failed: {}",

@@ -123,7 +123,6 @@ aifw ALL=(ALL) NOPASSWD: /usr/bin/tar *
 aifw ALL=(ALL) NOPASSWD: /usr/bin/tee *
 aifw ALL=(ALL) NOPASSWD: /usr/bin/wg *
 aifw ALL=(ALL) NOPASSWD: /usr/sbin/chown *
-aifw ALL=(ALL) NOPASSWD: /usr/sbin/freebsd-update *
 aifw ALL=(ALL) NOPASSWD: /usr/sbin/pkg *
 aifw ALL=(ALL) NOPASSWD: /usr/sbin/service *
 aifw ALL=(ALL) NOPASSWD: /usr/sbin/sysrc *
