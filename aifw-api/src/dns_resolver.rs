@@ -177,9 +177,25 @@ async fn sysrc_set_if_different(key: &str, value: &str) {
 }
 
 /// Copy a file to a destination via the `aifw-sudo-install` helper —
-/// no shell interpolation (#204).
-async fn sudo_copy(src: &str, dest: &str) {
-    let _ = aifw_core::sudo::install(Some("0644"), None, None, src, dest).await;
+/// no shell interpolation (#204). Errors are returned and logged: this
+/// used to discard them, which hid that rdns.toml was never on the
+/// helper's allowlist (#783).
+async fn sudo_copy(src: &str, dest: &str) -> Result<(), String> {
+    match aifw_core::sudo::install(Some("0644"), None, None, src, dest).await {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let err = format!(
+                "install {dest}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            tracing::error!(error = %err, "dns: writing config file failed");
+            Err(err)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, dest, "dns: writing config file failed");
+            Err(format!("install {dest}: {e}"))
+        }
+    }
 }
 
 /// Validate a domain name — alphanumeric, hyphens, dots only.
@@ -1013,8 +1029,11 @@ async fn generate_rdns_zones(pool: &SqlitePool) -> Vec<(String, String)> {
                     } else {
                         format!("{}.{}", hostname, domain)
                     };
+                    // Exactly one trailing dot (#783): this used to render
+                    // `host.domain...`, which rDNS 1.21.0 rejects — and
+                    // with it the whole reverse zone.
                     ptr_records.push(format!(
-                        "{}.{}.{}.{}.in-addr.arpa. IN PTR {}.{}.",
+                        "{}.{}.{}.{}.in-addr.arpa. IN PTR {}{}",
                         octets[3],
                         octets[2],
                         octets[1],
@@ -1623,6 +1642,16 @@ pub async fn reconcile_rdns_config(state: &AppState) {
         tracing::error!(%code, "rdns: writing the regenerated config failed");
         return;
     }
+    // Trust the file, not the write call (#783: a refused install used to
+    // be reported as a successful refresh).
+    if tokio::fs::read_to_string(RDNS_CONF)
+        .await
+        .unwrap_or_default()
+        != wanted
+    {
+        tracing::error!("rdns: config still differs after writing it; not restarting rdns");
+        return;
+    }
     let restart = aifw_core::sudo::service("rdns", "restart").await;
     if aifw_core::sudo::warn_on_fail("rdns: restart after config refresh", &restart) {
         tracing::info!("rdns: config refreshed to this release's format and rdns restarted");
@@ -1665,6 +1694,30 @@ async fn check_rdns_config(conf: &str) -> Result<(), String> {
     Err(stderr.trim().to_string())
 }
 
+/// Remove zone files that the current config no longer generates (#783).
+/// Replaces a `sudo find … -delete` that sudoers never granted, so stale
+/// zones were never cleaned up. Only removes stale files, so a zone being
+/// rewritten is never briefly missing.
+async fn remove_stale_rdns_zones(zones: &[(String, String)]) {
+    let keep: std::collections::HashSet<String> = zones
+        .iter()
+        .map(|(f, _)| sanitize_zone_filename(f))
+        .collect();
+    let Ok(mut dir) = tokio::fs::read_dir("/usr/local/etc/rdns/zones").await else {
+        return;
+    };
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".zone") || keep.contains(&name) || sanitize_zone_filename(&name) != name
+        {
+            continue;
+        }
+        let path = format!("/usr/local/etc/rdns/zones/{name}");
+        let res = aifw_core::sudo::rm(&["-f", &path]).await;
+        aifw_core::sudo::warn_on_fail("rdns: remove stale zone file", &res);
+    }
+}
+
 /// Write config files for a backend. Does not touch services.
 async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(), StatusCode> {
     match backend {
@@ -1674,8 +1727,9 @@ async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(
             tokio::fs::write(tmp_path, &conf)
                 .await
                 .map_err(|_| internal())?;
-            sudo_copy(tmp_path, "/var/unbound/unbound.conf").await;
+            let res = sudo_copy(tmp_path, "/var/unbound/unbound.conf").await;
             let _ = tokio::fs::remove_file(tmp_path).await;
+            res.map_err(|_| internal())?;
             let _ = aifw_core::sudo::chown_r("unbound:unbound", "/var/unbound").await;
             Ok(())
         }
@@ -1696,21 +1750,12 @@ async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(
             let conf = generate_rdns_conf(&state.pool).await;
             let tmp = "/tmp/aifw_rdns.toml";
             tokio::fs::write(tmp, &conf).await.map_err(|_| internal())?;
-            sudo_copy(tmp, "/usr/local/etc/rdns/rdns.toml").await;
+            let res = sudo_copy(tmp, RDNS_CONF).await;
             let _ = tokio::fs::remove_file(tmp).await;
+            res.map_err(|_| internal())?;
 
             let zones = generate_rdns_zones(&state.pool).await;
-            let res = Command::new("/usr/local/bin/sudo")
-                .args([
-                    "/usr/bin/find",
-                    "/usr/local/etc/rdns/zones",
-                    "-name",
-                    "*.zone",
-                    "-delete",
-                ])
-                .output()
-                .await;
-            aifw_core::sudo::warn_on_fail("rdns: clear stale zone files", &res);
+            remove_stale_rdns_zones(&zones).await;
             for (filename, content) in &zones {
                 let safe_name = sanitize_zone_filename(filename);
                 if safe_name.is_empty() {
@@ -1721,8 +1766,9 @@ async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(
                 tokio::fs::write(&tmp_zone, content)
                     .await
                     .map_err(|_| internal())?;
-                sudo_copy(&tmp_zone, &dest_zone).await;
+                let res = sudo_copy(&tmp_zone, &dest_zone).await;
                 let _ = tokio::fs::remove_file(&tmp_zone).await;
+                res.map_err(|_| internal())?;
             }
 
             let hosts_rpz_path = "/usr/local/etc/rdns/rpz/hosts.rpz";
@@ -1731,8 +1777,9 @@ async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(
                 tokio::fs::write(tmp_rpz, &rpz_content)
                     .await
                     .map_err(|_| internal())?;
-                sudo_copy(tmp_rpz, hosts_rpz_path).await;
+                let res = sudo_copy(tmp_rpz, hosts_rpz_path).await;
                 let _ = tokio::fs::remove_file(tmp_rpz).await;
+                res.map_err(|_| internal())?;
             } else {
                 let res = Command::new("/usr/local/bin/sudo")
                     .args(["/bin/rm", "-f", hosts_rpz_path])
@@ -1746,8 +1793,9 @@ async fn write_backend_config_files(state: &AppState, backend: &str) -> Result<(
                 tokio::fs::write(tmp_rpz, &rpz_content)
                     .await
                     .map_err(|_| internal())?;
-                sudo_copy(tmp_rpz, "/usr/local/etc/rdns/rpz/blocklist.rpz").await;
+                let res = sudo_copy(tmp_rpz, "/usr/local/etc/rdns/rpz/blocklist.rpz").await;
                 let _ = tokio::fs::remove_file(tmp_rpz).await;
+                res.map_err(|_| internal())?;
             }
             Ok(())
         }
@@ -2514,6 +2562,43 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #783: host-override PTR targets end in exactly one dot. They used
+    /// to render `host.domain...`, and rDNS 1.21.0 rejects the whole zone.
+    #[tokio::test]
+    async fn host_override_ptr_has_one_trailing_dot() {
+        let db = aifw_core::Database::new_in_memory().await.unwrap();
+        let pool = db.pool().clone();
+        super::migrate(&pool).await.unwrap();
+        for (id, host, domain, ip) in [
+            ("h1", "aifw1", "zerosandones.us", "172.29.69.1"),
+            ("h2", "nas", "home.lan.", "172.29.69.9"),
+        ] {
+            sqlx::query(
+                "INSERT INTO dns_host_overrides (id, hostname, domain, record_type, value, enabled, created_at) \
+                 VALUES (?1, ?2, ?3, 'A', ?4, 1, '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(host)
+            .bind(domain)
+            .bind(ip)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let zones = super::generate_rdns_zones(&pool).await;
+        let reverse = zones
+            .iter()
+            .find(|(f, _)| f == "69.29.172.in-addr.arpa.zone")
+            .map(|(_, z)| z.clone())
+            .expect("reverse zone");
+        assert!(
+            reverse.contains("IN PTR aifw1.zerosandones.us.\n"),
+            "{reverse}"
+        );
+        assert!(reverse.contains("IN PTR nas.home.lan.\n"), "{reverse}");
+        assert!(!reverse.contains(".."), "{reverse}");
     }
 
     use super::*;

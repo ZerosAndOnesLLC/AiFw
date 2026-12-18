@@ -131,7 +131,9 @@ case "$DEST" in
     # libexec helper scripts (including the aifw-sudo-* wrappers themselves)
     /usr/local/libexec/aifw-*) ;;
 
-    # Companion service config + data
+    # Companion service config + data. rdns.toml itself was missing, so
+    # every write of the main rDNS config was refused (#783).
+    /usr/local/etc/rdns/rdns.toml) ;;
     /usr/local/etc/rdns/zones/*|/usr/local/etc/rdns/rpz/*) ;;
     /usr/local/etc/rdhcpd/*) ;;
     /usr/local/etc/rtime/*) ;;

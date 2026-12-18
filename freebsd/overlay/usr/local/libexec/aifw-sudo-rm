@@ -10,6 +10,7 @@
 #   /usr/local/share/aifw/ui/*     — UI staging area (updater)
 #   /usr/local/share/aifw/backup/* — pre-upgrade snapshot (updater)
 #   /usr/local/etc/rdns/rpz/*      — rDNS RPZ zone files
+#   /usr/local/etc/rdns/zones/*    — rDNS zone files (stale-zone cleanup, #783)
 #   /usr/local/etc/rdns/blocklists/* — rDNS blocklist files
 #   /usr/local/etc/swanctl/{conf.d,private,x509,x509ca}/aifw-* — IPsec (#530)
 #   /tmp/aifw-*                    — temp staging files we own
@@ -55,6 +56,7 @@ case "$TARGET" in
     /usr/local/share/aifw/ui|/usr/local/share/aifw/ui/*) ;;
     /usr/local/share/aifw/backup|/usr/local/share/aifw/backup/*) ;;
     /usr/local/etc/rdns/rpz|/usr/local/etc/rdns/rpz/*) ;;
+    /usr/local/etc/rdns/zones/*) ;;
     /usr/local/etc/rdns/blocklists|/usr/local/etc/rdns/blocklists/*) ;;
     /usr/local/etc/swanctl/conf.d/aifw-*.conf) ;;
     /usr/local/etc/swanctl/private/aifw-*.pem) ;;
