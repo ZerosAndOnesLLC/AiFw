@@ -29,6 +29,56 @@ fi
 ACTION="$1"
 shift
 
+# One freebsd-update operation at a time (#776). freebsd-update keeps all
+# of its state in /var/db/freebsd-update; an `install` that runs while a
+# `fetch` is still rebuilding that state installs from a half-written
+# INDEX-NEW, and every file missing from it counts as "removed by the
+# patch" and is deleted. On 2026-12-18 that took /bin/sleep, ps, pgrep,
+# cat, echo and ~140 more files off a live appliance (#636 was the same
+# class). Every state-changing action re-runs itself under one lock, so
+# they queue instead of interleaving — across the API, the daemon and
+# cron alike. `updatesready` only reads and stays lock-free so status
+# polls never block behind a long fetch.
+LOCK=/var/run/aifw-freebsd-update.lock
+case "$ACTION" in
+    fetch|install|upgrade|repair-base|reset)
+        if [ "${AIFW_FBU_LOCKED:-}" != 1 ]; then
+            exec /usr/bin/env AIFW_FBU_LOCKED=1 /usr/bin/lockf -k -t 3600 "$LOCK" "$0" "$ACTION" "$@"
+        fi
+        ;;
+esac
+
+# Refuse a patch-level install that would delete core base-system files
+# (#776). A security/errata patch replaces files; it never removes
+# /bin/sleep. When the staged install would, the staged state is broken
+# (interrupted or interleaved fetch), so stop before anything is touched.
+# Release upgrades (staged target release differs from the running
+# userland) legitimately drop old libraries and are left alone.
+guard_patch_install() {
+    workdir=/var/db/freebsd-update
+    bdhash=$(echo / | /sbin/sha256 -q)
+    staged="$workdir/${bdhash}-install"
+    [ -L "$staged" ] || return 0
+    target=$(cut -d'|' -f3 "$workdir/tag" 2>/dev/null || true)
+    running="$(/bin/freebsd-version -u 2>/dev/null | sed 's/-p[0-9]*$//')"
+    running="${running:-$(uname -r | sed 's/-p[0-9]*$//')}"
+    [ -n "$target" ] && [ "$target" = "$running" ] || return 0
+    [ -s "$staged/INDEX-OLD" ] && [ -s "$staged/INDEX-NEW" ] || {
+        echo "aifw-sudo-freebsd-update: staged update is incomplete (empty index); run a new update check first" >&2
+        return 1
+    }
+    removed=$(cut -d'|' -f1 "$staged/INDEX-NEW" | sort -u > "$workdir/.aifw-new.$$"
+              cut -d'|' -f1 "$staged/INDEX-OLD" | sort -u | comm -23 - "$workdir/.aifw-new.$$"
+              rm -f "$workdir/.aifw-new.$$")
+    core=$(printf '%s\n' "$removed" | grep -E '^/(bin|sbin|lib|libexec|usr/bin|usr/sbin|usr/lib|boot/kernel)/' || true)
+    if [ -n "$core" ]; then
+        n=$(printf '%s\n' "$core" | wc -l | tr -d ' ')
+        echo "aifw-sudo-freebsd-update: refusing install: the staged patch would delete $n base-system file(s) (e.g. $(printf '%s' "$core" | head -n 3 | tr '\n' ' ' | sed 's/ $//')); the staged update is corrupt, so reset it and check for updates again" >&2
+        return 1
+    fi
+    return 0
+}
+
 # ISO-installed appliances lack freebsd-update's state directory — the
 # live ISO mounts /var as tmpfs, so it never reaches the installed
 # system, and freebsd-update refuses to run rather than create it
@@ -66,6 +116,7 @@ case "$ACTION" in
             echo "aifw-sudo-freebsd-update: 'install' takes no extra args" >&2
             exit 1
         fi
+        guard_patch_install || exit 1
         exec /usr/sbin/freebsd-update install
         ;;
     upgrade)
