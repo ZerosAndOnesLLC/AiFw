@@ -161,7 +161,9 @@ fn ha_passes_are_interface_scoped() {
         "192.0.2.10".parse().unwrap(),
         24,
         Interface("vtnet1".into()),
-        "pw".into(),
+        // Not part of the rendered rule; random so no credential is
+        // hard-coded here.
+        uuid::Uuid::new_v4().simple().to_string(),
     );
     assert_eq!(
         vip.to_pf_rules(),
