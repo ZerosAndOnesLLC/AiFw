@@ -42,6 +42,23 @@ heal_one()
     fi
 }
 
+# The loop needs base tools that a damaged base system can lose (#776:
+# an interleaved freebsd-update deleted /bin/sleep, ps and pgrep). Without
+# `sleep` the wait below returns at once and the loop spins; without
+# `ps`/`pgrep` rc.subr reports every service as stopped, so each pass
+# would start another copy of everything until memory runs out. Check
+# them every pass: when any is missing, exit instead of healing, and let
+# daemon(8) (-R 5) bring the watchdog back to check again.
+require_base_tools() {
+    for tool in /bin/sleep /bin/ps /bin/pgrep /bin/pkill; do
+        if [ ! -x "$tool" ]; then
+            log "ERROR $tool is missing: base system damaged; not touching services (repair base, then restart aifw_watchdog)"
+            exit 1
+        fi
+    done
+}
+
+require_base_tools
 log "starting (pid $$, interval ${INTERVAL}s)"
 
 # Stop promptly on `service aifw_watchdog stop` (#722). The sleep runs in
@@ -94,11 +111,17 @@ while true; do
     # this loop — they have their own daemon(8) supervisors with -R 5
     # auto-restart, and we don't want the watchdog second-guessing
     # operator decisions to disable them.
+    require_base_tools
     for svc in aifw_daemon aifw_ids aifw_api; do
         heal_one "${svc}"
     done
     sleep "${INTERVAL}" &
     sleep_pid=$!
-    wait "${sleep_pid}"
+    # A wait that ends without a signal and with an error means the sleep
+    # itself failed: never loop again without a pause.
+    if ! wait "${sleep_pid}"; then
+        log "ERROR sleep failed; exiting so daemon(8) restarts the watchdog after a pause"
+        exit 1
+    fi
     sleep_pid=""
 done

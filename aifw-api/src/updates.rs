@@ -301,9 +301,33 @@ pub async fn update_status(
     }))
 }
 
+/// One OS update operation (check, install, release upgrade) at a time in
+/// this process (#776). An install that started while a check's
+/// `freebsd-update fetch` was still rebuilding its state installed from a
+/// half-written index and deleted ~150 base-system files, /bin/sleep among
+/// them. The sudo helper also serializes freebsd-update across processes
+/// with lockf; this turns a second click into an immediate, explained 409
+/// instead of a request that queues behind a long fetch.
+static OS_UPDATE_OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const OS_UPDATE_BUSY: &str =
+    "An update check or install is already running. Wait for it to finish, then try again.";
+
+fn os_update_busy() -> (StatusCode, Json<MessageResponse>) {
+    (
+        StatusCode::CONFLICT,
+        Json(MessageResponse {
+            message: OS_UPDATE_BUSY.into(),
+        }),
+    )
+}
+
 pub async fn check_updates(
     State(state): State<AppState>,
-) -> Result<Json<MessageResponse>, StatusCode> {
+) -> Result<Json<MessageResponse>, (StatusCode, Json<MessageResponse>)> {
+    let Ok(_op) = OS_UPDATE_OP.try_lock() else {
+        return Err(os_update_busy());
+    };
     let now = Utc::now().to_rfc3339();
     save_config(&state.pool, "last_check", &now).await;
 
@@ -361,7 +385,10 @@ pub async fn check_updates(
 
 pub async fn install_updates(
     State(state): State<AppState>,
-) -> Result<Json<MessageResponse>, StatusCode> {
+) -> Result<Json<MessageResponse>, (StatusCode, Json<MessageResponse>)> {
+    let Ok(_op) = OS_UPDATE_OP.try_lock() else {
+        return Err(os_update_busy());
+    };
     let mut results = Vec::new();
 
     // Install pkg updates
@@ -481,6 +508,9 @@ pub async fn start_os_upgrade(
     State(state): State<AppState>,
     Json(req): Json<OsUpgradeRequest>,
 ) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+    let Ok(op) = OS_UPDATE_OP.try_lock() else {
+        return Err((StatusCode::CONFLICT, OS_UPDATE_BUSY.to_string()));
+    };
     let target = req.target.trim().to_string();
     // Same format the sudo helper enforces; reject early with a clear 400.
     let valid = {
@@ -539,6 +569,8 @@ pub async fn start_os_upgrade(
 
     let pool = state.pool.clone();
     tokio::spawn(async move {
+        // Held until this phase ends (#776); finalize takes it again.
+        let _op = op;
         // #641 pre-flight: stripped ISO installs are missing base files
         // that freebsd-update's component detection samples — without
         // them it decides world/base isn't installed and upgrades ONLY
@@ -841,6 +873,7 @@ pub async fn resume_os_upgrade(pool: SqlitePool) {
 /// `freebsd-update install` passes (world, then old-library cleanup),
 /// then verify the result before recording done.
 async fn finalize_os_upgrade(pool: SqlitePool, mut job: OsUpgradeState) {
+    let _op = OS_UPDATE_OP.lock().await;
     for pass in 1..=3u32 {
         match aifw_core::sudo::freebsd_update("install", &[]).await {
             Ok(o) if o.status.success() => {
@@ -1625,5 +1658,39 @@ mod maintenance_cron_tests {
     fn disabled_window_is_comment_only() {
         let c = maintenance_crontab(&mw(false));
         assert!(c.lines().all(|l| l.starts_with('#')), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod os_update_serialization_tests {
+    use super::*;
+
+    /// #776: while one OS update operation runs, a second check or install
+    /// is turned away with a 409 and an explanation, before it runs any
+    /// command (it never reaches the sudo helpers here).
+    #[tokio::test]
+    async fn second_operation_is_refused_while_one_runs() {
+        let state = crate::create_app_state_in_memory(crate::auth::AuthSettings::default())
+            .await
+            .unwrap();
+        let _running = OS_UPDATE_OP.lock().await;
+
+        for res in [
+            install_updates(State(state.clone())).await,
+            check_updates(State(state.clone())).await,
+        ] {
+            let (status, Json(body)) = res.expect_err("must be refused");
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.message.contains("already running"));
+        }
+        let err = start_os_upgrade(
+            State(state),
+            Json(OsUpgradeRequest {
+                target: "99.0".into(),
+            }),
+        )
+        .await
+        .expect_err("must be refused");
+        assert_eq!(err.0, StatusCode::CONFLICT, "{}", err.1);
     }
 }
