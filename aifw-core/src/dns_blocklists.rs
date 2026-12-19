@@ -2201,7 +2201,7 @@ mod tests {
             .unwrap();
         assert!(src.has_auth_key);
         let stored = src.auth_key.clone().unwrap();
-        assert!(crate::secrets::is_sealed(&stored), "{stored}");
+        assert!(crate::secrets::is_sealed(&stored), "key stored unsealed");
         assert_eq!(crate::secrets::open(&stored).unwrap(), "s3cret-k1");
         let json = serde_json::to_string(&src).unwrap();
         assert!(
