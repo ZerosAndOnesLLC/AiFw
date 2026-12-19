@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::{Duration as Span, OffsetDateTime};
 use tokio::sync::Mutex;
 
-use super::feeds::{self, CATALOG, Format};
+use super::feeds::{self, Format};
 use super::parse::{network, parse};
 use super::sanitize::{Dropped, sanitize};
 use crate::context::PluginContext;
@@ -27,7 +27,7 @@ const MAX_BODY: usize = 20 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a failed download, try again this soon (or at the normal
 /// interval, if shorter).
-const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::hours(1);
+const RETRY_AFTER_FAILURE: Span = Span::hours(1);
 /// pf's default `table-entries` limit is 200k across all tables.
 const MAX_ENTRIES_LIMIT: i64 = 190_000;
 
@@ -43,15 +43,37 @@ struct Settings {
     log_matches: bool,
     allowlist: Vec<String>,
     max_entries: i64,
+    custom_auth_key: Option<String>,
+    custom_auth_header: Option<String>,
 }
 
 /// A feed to download: a catalog entry or an operator URL.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Source {
     id: String,
     name: String,
+    /// The URL as configured, `{auth_key}` unexpanded: safe to show
     url: String,
     format: Format,
+    /// What is actually requested: `url` with the API key applied
+    fetch_url: String,
+    /// Extra request headers (the API key, when it goes in a header)
+    headers: Vec<(String, String)>,
+    /// The API key, for scrubbing it out of error messages
+    key: Option<String>,
+}
+
+/// Leaves out everything that can hold the API key
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("has_key", &self.key.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +88,7 @@ struct Config {
     mode: Mode,
     both_directions: bool,
     log_matches: bool,
-    refresh: chrono::Duration,
+    refresh: Span,
     allowlist: Vec<(IpAddr, u8)>,
     max_entries: usize,
 }
@@ -75,15 +97,39 @@ struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FeedMeta {
     etag: Option<String>,
-    last_attempt: Option<DateTime<Utc>>,
-    last_success: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_attempt: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_success: Option<OffsetDateTime>,
     last_error: Option<String>,
     entries: usize,
     skipped_lines: usize,
+    /// When a download last brought a different list
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_changed: Option<OffsetDateTime>,
+    /// The date the feed declares in its own header, as a Unix timestamp
+    #[serde(default)]
+    list_date: Option<i64>,
+    /// The URL (as configured, key placeholder unexpanded) this state is
+    /// for. When the catalog moves a feed, the old ETag and schedule no
+    /// longer apply
+    #[serde(default)]
+    url: Option<String>,
 }
 
 impl FeedMeta {
-    fn next_due(&self, refresh: chrono::Duration) -> Option<DateTime<Utc>> {
+    /// Unchanged, or self-dated, for more than 30 days
+    fn stale(&self, now: OffsetDateTime) -> bool {
+        aifw_core::feed_health::is_stale(
+            self.last_changed.map(OffsetDateTime::unix_timestamp),
+            self.list_date,
+            now.unix_timestamp(),
+        )
+    }
+}
+
+impl FeedMeta {
+    fn next_due(&self, refresh: Span) -> Option<OffsetDateTime> {
         match (
             self.last_error.is_some(),
             self.last_attempt,
@@ -95,7 +141,7 @@ impl FeedMeta {
         }
     }
 
-    fn is_due(&self, refresh: chrono::Duration, now: DateTime<Utc>) -> bool {
+    fn is_due(&self, refresh: Span, now: OffsetDateTime) -> bool {
         self.next_due(refresh).is_none_or(|due| due <= now)
     }
 }
@@ -106,7 +152,15 @@ struct State {
     meta: BTreeMap<String, FeedMeta>,
     table_entries: usize,
     dropped: Dropped,
-    last_applied: Option<DateTime<Utc>>,
+    last_applied: Option<OffsetDateTime>,
+}
+
+/// RFC 3339 text for the status JSON (what the UI parses)
+fn iso(t: Option<OffsetDateTime>) -> Option<String> {
+    t.and_then(|t| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    })
 }
 
 struct Inner {
@@ -151,18 +205,34 @@ fn config(s: &PluginSettings) -> Result<Config> {
         .iter()
         .filter_map(|id| feeds::find(id))
         .map(|f| Source {
-            id: f.id.to_string(),
-            name: f.name.to_string(),
-            url: f.url.to_string(),
+            id: f.id,
+            name: f.name,
+            fetch_url: f.url.clone(),
+            url: f.url,
             format: f.format,
+            headers: Vec::new(),
+            key: None,
         })
         .collect();
+    let key = s.custom_auth_key.filter(|k| !k.is_empty());
+    let header = s.custom_auth_header.filter(|h| !h.is_empty());
+    if let Some(k) = &key {
+        http::validate_auth_key(k).map_err(PluginError::Validation)?;
+    }
+    if let Some(h) = &header {
+        http::validate_auth_header(h).map_err(PluginError::Validation)?;
+    }
     for url in s.custom_urls {
+        let (fetch_url, headers) = http::apply_auth(&url, key.as_deref(), header.as_deref())
+            .map_err(|e| PluginError::Validation(format!("{url}: {e}")))?;
         sources.push(Source {
             id: custom_id(&url),
             name: url.clone(),
             url,
             format: Format::Lines,
+            fetch_url,
+            headers,
+            key: key.clone(),
         });
     }
     Ok(Config {
@@ -174,7 +244,7 @@ fn config(s: &PluginSettings) -> Result<Config> {
         },
         both_directions: s.direction == "both",
         log_matches: s.log_matches,
-        refresh: chrono::Duration::hours(s.refresh_hours),
+        refresh: Span::hours(s.refresh_hours),
         allowlist: s.allowlist.iter().filter_map(|c| parse_cidr(c)).collect(),
         max_entries: usize::try_from(s.max_entries).unwrap_or(1).max(1),
     })
@@ -238,7 +308,7 @@ fn meta_key(id: &str) -> String {
 }
 
 impl Inner {
-    fn any_due(&self, state: &State, now: DateTime<Utc>) -> bool {
+    fn any_due(&self, state: &State, now: OffsetDateTime) -> bool {
         self.cfg.sources.iter().any(|src| {
             state
                 .meta
@@ -261,7 +331,12 @@ impl Inner {
         let mut state = self.state.lock().await;
         for src in &self.cfg.sources {
             if let Some(meta) = ctx.kv_get_json::<FeedMeta>(&meta_key(&src.id)).await? {
-                state.meta.insert(src.id.clone(), meta);
+                // The feed moved: download from the new URL now, without the
+                // old URL's ETag. The old list stays in use until then.
+                let moved = meta.url.as_deref().is_some_and(|u| u != src.url);
+                if !moved {
+                    state.meta.insert(src.id.clone(), meta);
+                }
             }
             if let Some(list) = ctx.kv_get(&list_key(&src.id)).await? {
                 state.lists.insert(src.id.clone(), decode_list(&list));
@@ -296,7 +371,7 @@ impl Inner {
         let mut state = self.state.lock().await;
         state.table_entries = entries.len();
         state.dropped = dropped;
-        state.last_applied = Some(Utc::now());
+        state.last_applied = Some(OffsetDateTime::now_utc());
         Ok(entries.len())
     }
 
@@ -311,13 +386,14 @@ impl Inner {
         };
         // Only send If-None-Match when we still hold the list it refers to.
         let etag = meta.etag.clone().filter(|_| have_list);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let outcome = self
             .client
-            .get_text(&src.url, etag.as_deref(), MAX_BODY)
+            .get_text(&src.fetch_url, etag.as_deref(), &src.headers, MAX_BODY)
             .await;
 
         meta.last_attempt = Some(now);
+        meta.url = Some(src.url.clone());
         let mut new_list = None;
         let result = match outcome {
             Ok(Fetched::NotModified) => {
@@ -325,7 +401,7 @@ impl Inner {
                 meta.last_error = None;
                 "unchanged".to_string()
             }
-            Ok(Fetched::Body { text, etag }) => {
+            Ok(Fetched::Body { text, etag, .. }) => {
                 let parsed = parse(src.format, &text);
                 if parsed.entries.is_empty() && parsed.skipped > 0 {
                     let msg = format!(
@@ -335,6 +411,13 @@ impl Inner {
                     meta.last_error = Some(msg.clone());
                     msg
                 } else {
+                    let changed =
+                        self.state.lock().await.lists.get(&src.id) != Some(&parsed.entries);
+                    if changed || meta.last_changed.is_none() {
+                        meta.last_changed = Some(now);
+                    }
+                    meta.list_date =
+                        aifw_core::feed_health::declared_date(&text, now.unix_timestamp());
                     meta.last_success = Some(now);
                     meta.last_error = None;
                     meta.etag = etag;
@@ -346,7 +429,8 @@ impl Inner {
                 }
             }
             Err(e) => {
-                meta.last_error = Some(e.to_string());
+                let e = http::scrub_key(&e.to_string(), src.key.as_deref());
+                meta.last_error = Some(e.clone());
                 format!("failed: {e}")
             }
         };
@@ -389,7 +473,7 @@ impl Inner {
             ));
         }
         let _guard = RefreshGuard(&self.refreshing);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let due: Vec<Source> = {
             let state = self.state.lock().await;
             self.cfg
@@ -449,21 +533,45 @@ impl Plugin for ThreatFeeds {
     }
 
     fn settings_schema(&self) -> Vec<SettingField> {
-        let feed_options = CATALOG
+        let catalog = feeds::with_retired();
+        // Retired feeds stay selectable values (so a stored selection that
+        // includes one stays valid) but say they no longer do anything.
+        let feed_options = catalog
             .iter()
-            .map(|f| SelectOption::new(f.id, f.name).help(f.description))
+            .map(|(f, retired)| {
+                if *retired {
+                    SelectOption::new(&f.id, &format!("{} (retired)", f.name))
+                        .help("No longer offered or downloaded. Untick it.")
+                } else {
+                    SelectOption::new(&f.id, &f.name).help(&f.description)
+                }
+            })
             .collect();
-        let defaults: Vec<&str> = CATALOG
+        let defaults: Vec<&str> = catalog
             .iter()
-            .filter(|f| f.default_on)
-            .map(|f| f.id)
+            .filter(|(f, _)| f.default_on)
+            .map(|(f, _)| f.id.as_str())
             .collect();
         vec![
             SettingField::multi_select("feeds", "Feeds", feed_options, &defaults)
                 .help("Lists to download. Entries from every selected list are combined.")
                 .group("Sources"),
             SettingField::list("custom_urls", "Custom feed URLs", ListItem::Url, 20)
-                .help("Extra https:// lists with one IP address or CIDR per line.")
+                .help(
+                    "Extra https:// lists with one IP address or CIDR per line. For a \
+                     provider that needs an API key, put {auth_key} where the key goes in \
+                     the URL, or set a key header below.",
+                )
+                .group("Sources"),
+            SettingField::text("custom_auth_key", "API key for custom feeds", 512)
+                .secret()
+                .help("Replaces {auth_key} in custom feed URLs. Stored encrypted.")
+                .group("Sources"),
+            SettingField::text("custom_auth_header", "Send the API key in header", 64)
+                .help(
+                    "Optional, e.g. Auth-Key or X-Api-Key. When set, custom feeds also \
+                     send the key in this header.",
+                )
                 .group("Sources"),
             SettingField::integer("refresh_hours", "Refresh every (hours)", 1, 168, 12)
                 .help("Feed publishers ask clients not to download more than once an hour.")
@@ -563,7 +671,7 @@ impl Plugin for ThreatFeeds {
         }
         let due = {
             let state = inner.state.lock().await;
-            inner.any_due(&state, Utc::now())
+            inner.any_due(&state, OffsetDateTime::now_utc())
         };
         if due {
             inner.start_refresh(ctx, false);
@@ -580,7 +688,7 @@ impl PluginInstance for Running {
         }
         let due = {
             let state = self.inner.state.lock().await;
-            self.inner.any_due(&state, Utc::now())
+            self.inner.any_due(&state, OffsetDateTime::now_utc())
         };
         if due {
             self.inner.start_refresh(ctx, false);
@@ -643,11 +751,14 @@ impl PluginInstance for Running {
                     "name": s.name,
                     "url": s.url,
                     "entries": state.lists.get(&s.id).map_or(0, Vec::len),
-                    "last_success": meta.last_success,
-                    "last_attempt": meta.last_attempt,
+                    "last_success": iso(meta.last_success),
+                    "last_attempt": iso(meta.last_attempt),
                     "last_error": meta.last_error,
-                    "next_due": meta.next_due(inner.cfg.refresh),
+                    "next_due": iso(meta.next_due(inner.cfg.refresh)),
                     "skipped_lines": meta.skipped_lines,
+                    "last_changed": iso(meta.last_changed),
+                    "list_date": meta.list_date,
+                    "stale": meta.stale(OffsetDateTime::now_utc()),
                 })
             })
             .collect();
@@ -656,7 +767,7 @@ impl PluginInstance for Running {
             "table_entries": state.table_entries,
             "pf_table_entries": ctx.table_len(TABLE).await.ok(),
             "dropped": state.dropped,
-            "last_applied": state.last_applied,
+            "last_applied": iso(state.last_applied),
             "refreshing": inner.refreshing.load(Ordering::Acquire),
             "mode": if inner.cfg.mode == Mode::Block { "block" } else { "log" },
             "direction": if inner.cfg.both_directions { "both" } else { "inbound" },
@@ -671,23 +782,28 @@ mod tests {
     use crate::schema;
 
     fn settings(v: Value) -> PluginSettings {
+        settings_with_secrets(v, json!({}))
+    }
+
+    fn settings_with_secrets(v: Value, secrets: Value) -> PluginSettings {
         let schema = ThreatFeeds.settings_schema();
-        let (values, _) =
-            schema::normalize(&schema, v.as_object().unwrap(), &serde_json::Map::new()).unwrap();
-        schema::effective(&schema, &values, &serde_json::Map::new())
+        let (values, secrets) = schema::normalize(
+            &schema,
+            v.as_object().unwrap(),
+            secrets.as_object().unwrap(),
+        )
+        .unwrap();
+        schema::effective(&schema, &values, &secrets)
     }
 
     #[test]
     fn defaults_select_low_false_positive_feeds() {
         let cfg = config(&settings(json!({}))).unwrap();
         let ids: Vec<&str> = cfg.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["spamhaus-drop", "spamhaus-drop-v6", "feodo", "dshield"]
-        );
+        assert_eq!(ids, ["spamhaus-drop", "spamhaus-drop-v6", "dshield"]);
         assert_eq!(cfg.mode, Mode::Block);
         assert!(cfg.both_directions);
-        assert_eq!(cfg.refresh, chrono::Duration::hours(12));
+        assert_eq!(cfg.refresh, Span::hours(12));
         assert_eq!(cfg.max_entries, 150_000);
     }
 
@@ -740,32 +856,96 @@ mod tests {
 
     #[test]
     fn due_schedule() {
-        let refresh = chrono::Duration::hours(12);
-        let now = Utc::now();
+        let refresh = Span::hours(12);
+        let now = OffsetDateTime::now_utc();
         assert!(FeedMeta::default().is_due(refresh, now), "never fetched");
         let fresh = FeedMeta {
             last_attempt: Some(now),
             last_success: Some(now),
             ..Default::default()
         };
-        assert!(!fresh.is_due(refresh, now + chrono::Duration::hours(11)));
-        assert!(fresh.is_due(refresh, now + chrono::Duration::hours(12)));
+        assert!(!fresh.is_due(refresh, now + Span::hours(11)));
+        assert!(fresh.is_due(refresh, now + Span::hours(12)));
         let failed = FeedMeta {
             last_attempt: Some(now),
-            last_success: Some(now - chrono::Duration::hours(3)),
+            last_success: Some(now - Span::hours(3)),
             last_error: Some("HTTP 503".into()),
             ..Default::default()
         };
-        assert!(!failed.is_due(refresh, now + chrono::Duration::minutes(30)));
-        assert!(failed.is_due(refresh, now + chrono::Duration::hours(1)));
+        assert!(!failed.is_due(refresh, now + Span::minutes(30)));
+        assert!(failed.is_due(refresh, now + Span::hours(1)));
+    }
+
+    #[test]
+    fn feed_state_saved_by_older_versions_still_loads() {
+        // chrono wrote RFC 3339 with nanoseconds and a Z suffix.
+        let old = r#"{"etag":"\"x\"","last_attempt":"2026-12-19T19:30:42.123456789Z",
+            "last_success":"2026-12-19T19:30:42Z","last_error":null,"entries":5,"skipped_lines":0}"#;
+        let m: FeedMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.last_success.unwrap().unix_timestamp(), 1_797_708_642);
+        assert!(m.last_changed.is_none() && m.list_date.is_none());
+        let back: FeedMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.last_attempt, m.last_attempt);
+        assert_eq!(iso(m.last_success).as_deref(), Some("2026-12-19T19:30:42Z"));
+    }
+
+    #[tokio::test]
+    async fn a_moved_feed_forgets_its_old_etag_and_schedule() {
+        let t = PluginContext::for_tests(NAME).await;
+        let ctx = &t.ctx;
+        let fresh = |url: Option<&str>| FeedMeta {
+            etag: Some("\"old\"".into()),
+            last_attempt: Some(OffsetDateTime::now_utc()),
+            last_success: Some(OffsetDateTime::now_utc()),
+            entries: 1,
+            url: url.map(str::to_string),
+            ..Default::default()
+        };
+        let dshield = feeds::find("dshield").unwrap();
+        ctx.kv_set("list:dshield", "50.16.16.211/32\n")
+            .await
+            .unwrap();
+        ctx.kv_set_json(
+            &meta_key("dshield"),
+            &fresh(Some("https://old.example/block.txt")),
+        )
+        .await
+        .unwrap();
+        ctx.kv_set("list:spamhaus-drop", "1.2.3.0/24\n")
+            .await
+            .unwrap();
+        // State saved before URLs were recorded is kept.
+        ctx.kv_set_json(&meta_key("spamhaus-drop"), &fresh(None))
+            .await
+            .unwrap();
+        let cfg = config(&settings(json!({"feeds": ["dshield", "spamhaus-drop"]}))).unwrap();
+        let inner = Inner {
+            client: http::Client::new(NAME, FETCH_TIMEOUT, false),
+            cfg,
+            state: Mutex::new(State::default()),
+            refreshing: AtomicBool::new(false),
+        };
+        inner.load(ctx).await.unwrap();
+        let state = inner.state.lock().await;
+        assert!(
+            !state.meta.contains_key("dshield"),
+            "moved: due now, no ETag"
+        );
+        assert!(
+            state.lists.contains_key("dshield"),
+            "old list kept meanwhile"
+        );
+        assert!(state.meta.contains_key("spamhaus-drop"));
+        assert!(inner.any_due(&state, OffsetDateTime::now_utc()));
+        assert_ne!(dshield.url, "https://old.example/block.txt");
     }
 
     /// Mark every default feed as freshly fetched so no download is due
     /// and the test never touches the network.
     async fn mark_fresh(ctx: &PluginContext, ids: &[&str]) {
         let meta = FeedMeta {
-            last_attempt: Some(Utc::now()),
-            last_success: Some(Utc::now()),
+            last_attempt: Some(OffsetDateTime::now_utc()),
+            last_success: Some(OffsetDateTime::now_utc()),
             entries: 2,
             ..Default::default()
         };
@@ -780,14 +960,10 @@ mod tests {
         let ctx = &t.ctx;
 
         // A previous run left one feed's list behind.
-        ctx.kv_set("list:feodo", "50.16.16.211/32\n10.0.0.0/8\n")
+        ctx.kv_set("list:dshield", "50.16.16.211/32\n10.0.0.0/8\n")
             .await
             .unwrap();
-        mark_fresh(
-            ctx,
-            &["spamhaus-drop", "spamhaus-drop-v6", "feodo", "dshield"],
-        )
-        .await;
+        mark_fresh(ctx, &["spamhaus-drop", "spamhaus-drop-v6", "dshield"]).await;
 
         let p = ThreatFeeds.start(&settings(json!({})), ctx).await.unwrap();
 
@@ -811,7 +987,7 @@ mod tests {
             .run_action("lookup", json!({"ip": "50.16.16.211"}), ctx)
             .await
             .unwrap();
-        assert_eq!(hit["listed_in"], json!(["abuse.ch Feodo Tracker"]));
+        assert_eq!(hit["listed_in"], json!(["DShield top attackers"]));
         assert_eq!(hit["blocked"], true);
         let miss = p
             .run_action("lookup", json!({"ip": "8.8.8.8"}), ctx)
@@ -843,14 +1019,16 @@ mod tests {
         // The SSRF guard refuses loopback feeds; test the fetch path
         // through the HTTP client with a LAN-allowing client instead.
         let srv = TestServer::bind().await;
-        let url = srv.url("/list.txt");
-        srv.run(vec![
+        // A keyed feed: key in the path and in a header.
+        let url = srv.url("/v2/{auth_key}/list.txt");
+        let seen = srv.run(vec![
             Reply::body(
                 200,
-                "# comment\nnot-an-address\n1.2.3.0/24\n5.6.7.8\n10.0.0.1\n",
+                "# Last updated: 2026-03-04 14:28:39 UTC\nnot-an-address\n1.2.3.0/24\n5.6.7.8\n10.0.0.1\n",
             )
             .header("ETag", "\"abc\""),
         ]);
+        let (fetch_url, headers) = http::apply_auth(&url, Some("k9"), Some("Auth-Key")).unwrap();
         let inner = Arc::new(Inner {
             client: http::Client::new(NAME, FETCH_TIMEOUT, true),
             cfg: Config {
@@ -859,11 +1037,14 @@ mod tests {
                     name: url.clone(),
                     url: url.clone(),
                     format: Format::Lines,
+                    fetch_url,
+                    headers,
+                    key: Some("k9".into()),
                 }],
                 mode: Mode::Block,
                 both_directions: false,
                 log_matches: false,
-                refresh: chrono::Duration::hours(12),
+                refresh: Span::hours(12),
                 allowlist: Vec::new(),
                 max_entries: 1000,
             },
@@ -880,9 +1061,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(meta.etag.as_deref(), Some("\"abc\""));
+        assert!(meta.last_changed.is_some());
+        assert_eq!(meta.list_date, Some(1_772_582_400), "2026-03-04");
+        assert!(
+            meta.stale(OffsetDateTime::now_utc()),
+            "self-dated March 2026"
+        );
         assert_eq!(meta.entries, 3);
         assert_eq!(meta.skipped_lines, 1);
         assert_eq!(t.pf.get_table_entries(TABLE).await.unwrap().len(), 2);
+        let head = seen.lock().await[0].0.to_ascii_lowercase();
+        assert!(head.starts_with("get /v2/k9/list.txt "), "{head}");
+        assert!(head.contains("auth-key: k9"), "{head}");
+    }
+
+    #[test]
+    fn custom_feed_keys_are_validated_and_never_shown() {
+        let url = "https://feeds.example.com/v2/{auth_key}/ips.txt";
+        let err = config(&settings(json!({"custom_urls": [url]}))).unwrap_err();
+        assert!(err.to_string().contains("{auth_key}"), "{err}");
+        let key = json!({"custom_auth_key": "s3cret"});
+        let cfg = config(&settings_with_secrets(
+            json!({"custom_urls": [url], "custom_auth_header": "X-Api-Key"}),
+            key.clone(),
+        ))
+        .unwrap();
+        let src = cfg.sources.iter().find(|s| s.url == url).unwrap();
+        assert_eq!(src.fetch_url, "https://feeds.example.com/v2/s3cret/ips.txt");
+        assert!(!format!("{src:?}").contains("s3cret"));
+        assert!(
+            config(&settings_with_secrets(
+                json!({"custom_urls": [url], "custom_auth_header": "Host"}),
+                key,
+            ))
+            .is_err()
+        );
     }
 }
 
@@ -892,29 +1105,55 @@ mod tests {
 mod live {
     use super::*;
 
+    /// Feeds known to be out of date that we keep offering for now. A new
+    /// stale feed fails the check; remove an entry once it's fixed or retired.
+    const KNOWN_STALE: &[&str] = &["feodo"];
+
     #[tokio::test]
     #[ignore = "downloads every catalog feed from the internet"]
     async fn live_catalog_feeds_download_and_parse() {
         let client = http::Client::new(NAME, FETCH_TIMEOUT, false);
-        for feed in CATALOG {
-            let Fetched::Body { text, .. } = client
-                .get_text(feed.url, None, MAX_BODY)
-                .await
-                .unwrap_or_else(|e| panic!("{}: {e}", feed.id))
-            else {
-                panic!("{}: unexpected 304", feed.id);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut problems = Vec::new();
+        for feed in feeds::catalog() {
+            let text = match client.get_text(&feed.url, None, &[], MAX_BODY).await {
+                Ok(Fetched::Body { text, .. }) => text,
+                Ok(Fetched::NotModified) => {
+                    problems.push(format!("{}: unexpected 304", feed.id));
+                    continue;
+                }
+                Err(e) => {
+                    problems.push(format!("{}: {e}", feed.id));
+                    continue;
+                }
             };
             let parsed = parse(feed.format, &text);
             let (kept, dropped) = sanitize(parsed.entries.clone(), &[], 190_000);
+            let date = aifw_core::feed_health::declared_date(&text, now);
+            let stale = aifw_core::feed_health::is_stale(None, date, now);
             println!(
-                "{:<18} parsed {:>6} skipped {:>3} kept {:>6} dropped {:?}",
+                "{:<18} parsed {:>6} skipped {:>3} kept {:>6} dropped {:?}{}",
                 feed.id,
                 parsed.entries.len(),
                 parsed.skipped,
                 kept.len(),
-                dropped
+                dropped,
+                if stale { " STALE" } else { "" }
             );
-            assert!(!kept.is_empty(), "{} produced no usable entries", feed.id);
+            if kept.is_empty() && !KNOWN_STALE.contains(&feed.id.as_str()) {
+                problems.push(format!("{}: no usable entries", feed.id));
+            }
+            if stale && !KNOWN_STALE.contains(&feed.id.as_str()) {
+                problems.push(format!(
+                    "{}: feed says it is more than 30 days old",
+                    feed.id
+                ));
+            }
         }
+        assert!(
+            problems.is_empty(),
+            "feed problems:\n{}",
+            problems.join("\n")
+        );
     }
 }

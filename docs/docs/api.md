@@ -283,6 +283,9 @@ Sensible defaults are applied when omitted; check the relevant subsystem doc for
 | `POST` | `/api/v1/dns/blocklists/refresh-all` | Refresh every enabled source |
 | `GET`,&nbsp;`PUT` | `/api/v1/dns/blocklists/enabled` | Toggle blocklist enforcement |
 | `GET`,&nbsp;`PUT` | `/api/v1/dns/blocklists/schedule` | Refresh schedule (cron-ish) |
+| `GET` | `/api/v1/dns/blocklists/lookup?domain=` | Which lists block a domain; whitelist / custom-block matches |
+| `GET` | `/api/v1/dns/blocklists/presets` | Basic / Balanced / Strict list presets |
+| `POST` | `/api/v1/dns/blocklists/preset` | Enable a preset's built-in lists (`{"id":"balanced"}`) |
 | `GET`,&nbsp;`POST` | `/api/v1/dns/customblocks` | Manual block list |
 | `DELETE` | `/api/v1/dns/customblocks/{id}` | Remove a custom block |
 | `GET`,&nbsp;`POST` | `/api/v1/dns/whitelist` | Allow-list overrides |

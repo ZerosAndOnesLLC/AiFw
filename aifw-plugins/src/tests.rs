@@ -986,3 +986,66 @@ async fn list_follows_registry_order() {
     let names: Vec<String> = fx.mgr.list().into_iter().map(|s| s.name).collect();
     assert_eq!(names, ["zeta", "alpha"]);
 }
+
+/// A plugin whose schema changes at runtime, like threat-feeds' options
+/// following the live feed catalog.
+struct Shifting {
+    options: Arc<Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait]
+impl Plugin for Shifting {
+    fn info(&self) -> PluginInfo {
+        PluginInfo {
+            name: "shifting".to_string(),
+            title: "Shifting".to_string(),
+            version: "0.0.0".to_string(),
+            description: "test".to_string(),
+            author: "test".to_string(),
+            hooks: vec![],
+        }
+    }
+
+    fn settings_schema(&self) -> Vec<SettingField> {
+        let opts = self
+            .options
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| SelectOption::new(o, o))
+            .collect();
+        vec![SettingField::multi_select("pick", "Pick", opts, &["a"])]
+    }
+
+    async fn start(
+        &self,
+        _settings: &PluginSettings,
+        _ctx: &PluginContext,
+    ) -> crate::Result<Box<dyn PluginInstance>> {
+        Ok(Box::new(ProbeRunning {
+            b: Behaviour::default(),
+            seen: Arc::new(Seen::default()),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn restart_rebuilds_a_schema_that_changed() {
+    let options = Arc::new(Mutex::new(vec!["a"]));
+    let p: Arc<dyn Plugin> = Arc::new(Shifting {
+        options: options.clone(),
+    });
+    let fx = fixture(vec![p]).await;
+    let opts = |mgr: &PluginManager| -> usize {
+        match &mgr.schema("shifting").unwrap()[0].kind {
+            schema::FieldKind::MultiSelect { options } => options.len(),
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(opts(&fx.mgr), 1);
+    options.lock().unwrap().push("b");
+    assert_eq!(opts(&fx.mgr), 1, "cached until a restart");
+    fx.mgr.restart("shifting").await.unwrap();
+    assert_eq!(opts(&fx.mgr), 2);
+    assert!(fx.mgr.restart("nope").await.is_err());
+}

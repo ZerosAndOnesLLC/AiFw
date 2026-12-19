@@ -347,6 +347,10 @@ pub(crate) fn dns_write() -> Router<AppState> {
             put(dns_blocklists::set_enabled),
         )
         .route(
+            "/api/v1/dns/blocklists/preset",
+            post(dns_blocklists::apply_preset),
+        )
+        .route(
             "/api/v1/dns/whitelist",
             post(dns_blocklists::create_whitelist),
         )

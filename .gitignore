@@ -41,3 +41,5 @@ Cargo.lock
 *.pem
 *.key
 !freebsd/overlay/usr/local/etc/aifw/update-signing.pub
+# Feed catalog signature: made by the Pages workflow, never committed
+docs/catalog/v1/catalog.json.sig

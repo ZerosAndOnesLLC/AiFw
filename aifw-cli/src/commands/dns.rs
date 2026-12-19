@@ -114,6 +114,15 @@ pub enum BlocklistCmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Show which lists block a domain, and whether the whitelist lets it through
+    Lookup {
+        domain: String,
+    },
+    /// Enable a preset set of built-in lists (others are turned off), then refresh
+    Preset {
+        #[arg(value_parser = ["basic", "balanced", "strict"])]
+        id: String,
+    },
 }
 
 /// Resolver service endpoints answer 200 with a report; a rollback or a
@@ -455,6 +464,54 @@ async fn blocklists(
                 .into());
             }
             Ok(())
+        }
+        BlocklistCmd::Lookup { domain } => {
+            let q: String = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("domain", &domain)
+                .finish();
+            let v = client.get(&format!("/dns/blocklists/lookup?{q}")).await?;
+            if ctx.format().is_structured() {
+                return ctx.raw(&v);
+            }
+            let name = v["domain"].as_str().unwrap_or(&domain);
+            let lists: Vec<&str> = v["lists"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|l| l["name"].as_str()).collect())
+                .unwrap_or_default();
+            let verdict = if v["blocked"] == json!(true) {
+                "BLOCKED"
+            } else {
+                "allowed"
+            };
+            ctx.io.println(&format!("{name}: {verdict}"));
+            if !lists.is_empty() {
+                ctx.io.println(&format!("  lists: {}", lists.join(", ")));
+            }
+            if let Some(p) = v["custom_block"].as_str() {
+                ctx.io.println(&format!("  custom block: {p}"));
+            }
+            if let Some(p) = v["whitelisted"].as_str() {
+                ctx.io.println(&format!("  whitelisted by: {p}"));
+            }
+            Ok(())
+        }
+        BlocklistCmd::Preset { id } => {
+            client
+                .post("/dns/blocklists/preset", &json!({ "id": id }))
+                .await?;
+            let v = client
+                .request_with_timeout(
+                    reqwest::Method::POST,
+                    "/dns/blocklists/refresh-all",
+                    None,
+                    refresh_timeout,
+                )
+                .await?;
+            let ok = crate::cli::output::rows(&v)
+                .iter()
+                .filter(|o| o["ok"] == json!(true))
+                .count();
+            ctx.message(&v, &format!("Preset {id} applied; {ok} list(s) refreshed"))
         }
         BlocklistCmd::Schedule { file } => {
             let v = match file {

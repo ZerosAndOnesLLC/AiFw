@@ -13,5 +13,5 @@ mod parse;
 mod plugin;
 mod sanitize;
 
-pub use feeds::{CATALOG, Feed, Format};
+pub use feeds::{Feed, Format, catalog};
 pub use plugin::ThreatFeeds;
