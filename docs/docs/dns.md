@@ -112,6 +112,8 @@ curl -X POST https://aifw.local/api/v1/dns/resolver/apply \
 
 A source has a name and a URL pointing at any standard hosts-file or domain-list format. Pull cadence is set via `PUT /api/v1/dns/blocklists/schedule`. The default block action is `nxdomain` (the resolver returns `NXDOMAIN`); switching to `redirect` requires a `blocklist_redirect_ip`. Whitelist patterns override blocklists, so adding `youtube.com` to the whitelist will pass even if a list contains it.
 
+Downloads must use a public `https://` URL. AiFw sends the list's last `ETag`, so a list that hasn't changed isn't downloaded again. A download that fails leaves the list's current version in place. A failed download shows the HTTP status and the server's plain-text explanation on the source. A download is also refused when it is a web page instead of a list, or when it contains no domains. A scheduled refresh also holds back a list that shrank by more than half; refresh it by hand to accept it. A failed source is retried after an hour instead of at the next scheduled run.
+
 ## DNSSEC
 
 Toggle validation with **DNSSEC Validation** under Services &rarr; DNS &rarr; Resolver, or `dnssec` on `PUT /api/v1/dns/resolver/config`. The setup wizard turns it **off** on new installs. An install whose config has no stored value uses the built-in default, `true`.

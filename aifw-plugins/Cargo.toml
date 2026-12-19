@@ -23,5 +23,8 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+aifw-core = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

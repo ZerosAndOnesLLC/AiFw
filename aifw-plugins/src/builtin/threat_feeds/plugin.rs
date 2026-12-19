@@ -314,7 +314,7 @@ impl Inner {
         let now = Utc::now();
         let outcome = self
             .client
-            .get_text(&src.url, etag.as_deref(), MAX_BODY)
+            .get_text(&src.url, etag.as_deref(), &[], MAX_BODY)
             .await;
 
         meta.last_attempt = Some(now);
@@ -325,7 +325,7 @@ impl Inner {
                 meta.last_error = None;
                 "unchanged".to_string()
             }
-            Ok(Fetched::Body { text, etag }) => {
+            Ok(Fetched::Body { text, etag, .. }) => {
                 let parsed = parse(src.format, &text);
                 if parsed.entries.is_empty() && parsed.skipped > 0 {
                     let msg = format!(
@@ -891,7 +891,7 @@ mod live {
         let client = http::Client::new(NAME, FETCH_TIMEOUT, false);
         for feed in CATALOG {
             let Fetched::Body { text, .. } = client
-                .get_text(feed.url, None, MAX_BODY)
+                .get_text(feed.url, None, &[], MAX_BODY)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", feed.id))
             else {

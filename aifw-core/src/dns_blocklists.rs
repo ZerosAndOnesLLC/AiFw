@@ -22,12 +22,19 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
+use crate::outbound_http::{Client, Fetched};
+
 /// Directory where per-source RPZ zone files are written for rDNS to load
 pub const RPZ_DIR: &str = "/usr/local/etc/rdns/rpz";
 /// Unix socket used to tell rDNS to reload its RPZ zones (`reload-rpz`)
 pub const CONTROL_SOCKET: &str = "/var/run/rdns/control.sock";
 const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
-const HTTP_TIMEOUT_SECS: u64 = 30;
+const HTTP_TIMEOUT_SECS: u64 = 60;
+/// A failed source is retried by the scheduler after this long instead of
+/// waiting for the next cron run
+const RETRY_AFTER_FAILURE_SECS: i64 = 3600;
+/// Lists smaller than this skip the shrink check: small lists swing a lot
+const SHRINK_CHECK_MIN_RULES: i64 = 100;
 
 // ============================================================================
 // Types
@@ -63,6 +70,11 @@ pub struct BlocklistSource {
     pub last_error: Option<String>,
     /// Seeded by AiFw — can be disabled but not deleted
     pub built_in: bool,
+    /// Unix timestamp of the last download attempt, successful or not
+    pub last_attempt: Option<i64>,
+    /// `ETag` of the body behind the current zone, sent as `If-None-Match`
+    #[serde(skip)]
+    pub etag: Option<String>,
 }
 
 /// Request body for creating a blocklist source (`POST` via the API)
@@ -210,6 +222,10 @@ pub async fn migrate(pool: &SqlitePool) -> aifw_common::Result<()> {
     )
     .execute(pool)
     .await?;
+    // #780: retry-after-failure and conditional downloads.
+    crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "last_attempt", "INTEGER")
+        .await?;
+    crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "etag", "TEXT").await?;
 
     sqlx::query(
         r#"
@@ -526,7 +542,8 @@ pub fn validate_pattern(p: &str) -> Result<(), String> {
 /// pruning; an explicit list keeps the count deterministic. Columns are in
 /// `CREATE TABLE` schema order and cover every field `row_to_source` reads.
 const DNS_BLOCKLIST_SOURCE_COLUMNS: &str = "id, name, category, url, format, enabled, \
-    action, redirect_ip, last_updated, last_sha256, rule_count, last_error, built_in";
+    action, redirect_ip, last_updated, last_sha256, rule_count, last_error, built_in, \
+    last_attempt, etag";
 
 fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
     BlocklistSource {
@@ -543,6 +560,8 @@ fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
         rule_count: row.get("rule_count"),
         last_error: row.get("last_error"),
         built_in: row.get::<i64, _>("built_in") != 0,
+        last_attempt: row.get("last_attempt"),
+        etag: row.get("etag"),
     }
 }
 
@@ -833,39 +852,79 @@ pub async fn delete_pattern(pool: &SqlitePool, table: &str, id: i64) -> Result<(
 // Downloader / parser / writer
 // ============================================================================
 
-async fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    // SEC-H3 (#288): block SSRF / local-file reads via operator-set blocklist
-    // URLs — https-only, no internal/metadata targets. Redirects stay enabled
-    // (--proto-redir =https) so http→internal redirects are refused.
-    crate::net_safety::validate_outbound_url(url).await?;
-    let out = tokio::process::Command::new("curl")
-        .args([
-            "-sfL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            &HTTP_TIMEOUT_SECS.to_string(),
-            "--max-filesize",
-            &MAX_DOWNLOAD_BYTES.to_string(),
-            "-A",
-            "AiFw-Blocklist-Updater/1.0",
-            url,
-        ])
-        .output()
+/// Client for list downloads: public https destinations only (SSRF guard,
+/// SEC-H3 #288), every redirect re-checked, body size capped
+fn http_client() -> Client {
+    Client::new(
+        "dns-blocklists",
+        Duration::from_secs(HTTP_TIMEOUT_SECS),
+        false,
+    )
+}
+
+/// Download `url`, sending `etag` as `If-None-Match`. Errors carry the HTTP
+/// status and, for plain-text error bodies, what the server said
+async fn fetch(client: &Client, url: &str, etag: Option<&str>) -> Result<Fetched, String> {
+    client
+        .get_text(url, etag, &[], MAX_DOWNLOAD_BYTES)
         .await
-        .map_err(|e| format!("spawn curl failed: {e}"))?;
-    if !out.status.success() {
+        .map_err(|e| e.to_string())
+}
+
+/// Checks on a fresh download before it replaces a source's zone. An `Err`
+/// keeps the previous zone in place and is shown as the source's error.
+/// `prev_rules` is the rule count of the zone on disk (0 when none);
+/// `accept_shrink` is set for operator-started refreshes, which take a
+/// shrunken list as deliberate.
+fn check_download(
+    text: &str,
+    content_type: Option<&str>,
+    new_rules: i64,
+    prev_rules: i64,
+    accept_shrink: bool,
+) -> Result<(), String> {
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let html = head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || (content_type == Some("text/html") && head.starts_with('<'));
+    if html {
+        return Err(
+            "the server sent a web page, not a list (the list has probably moved or now \
+             needs a login); kept the previous version"
+                .into(),
+        );
+    }
+    if new_rules == 0 {
+        return Err(
+            "no domains found in the download (has the list format changed?); kept the \
+             previous version"
+                .into(),
+        );
+    }
+    if !accept_shrink && prev_rules >= SHRINK_CHECK_MIN_RULES && new_rules * 2 < prev_rules {
         return Err(format!(
-            "HTTP fetch failed (curl exit {})",
-            out.status.code().unwrap_or(-1)
+            "list shrank from {prev_rules} to {new_rules} entries; kept the previous version. \
+             Refresh it by hand to accept the new list"
         ));
     }
-    if out.stdout.len() > MAX_DOWNLOAD_BYTES {
-        return Err(format!("response exceeds {MAX_DOWNLOAD_BYTES} bytes"));
-    }
-    Ok(out.stdout)
+    Ok(())
+}
+
+/// Whether the scheduler should retry a failed source now
+fn retry_due(s: &BlocklistSource, now: i64) -> bool {
+    s.enabled
+        && s.last_error.is_some()
+        && s.last_attempt
+            .is_none_or(|t| now - t >= RETRY_AFTER_FAILURE_SECS)
+}
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 /// Extract the set of blocked domains from a downloaded list body according
@@ -1019,10 +1078,16 @@ pub fn custom_rpz_path() -> PathBuf {
 
 /// Download, parse, and write one source's RPZ file, persisting the result
 /// (timestamp, sha, rule count, or error) on the row. Skips the rebuild when
-/// the downloaded body's SHA-256 matches the last run. Errors if blocklisting
-/// is globally disabled; a disabled source just gets its file removed.
+/// the server answers 304 or the body's SHA-256 matches the last run, and
+/// keeps the current zone when the download fails [`check_download`].
+/// Operator-started: a shrunken list is accepted. Errors if blocklisting is
+/// globally disabled; a disabled source just gets its file removed.
 /// Does NOT reload rDNS — callers do that after a batch
 pub async fn refresh_source(pool: &SqlitePool, id: i64) -> RefreshOutcome {
+    refresh_source_with(pool, id, true).await
+}
+
+async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) -> RefreshOutcome {
     let mut outcome = RefreshOutcome {
         source_id: id,
         ok: false,
@@ -1048,24 +1113,39 @@ pub async fn refresh_source(pool: &SqlitePool, id: i64) -> RefreshOutcome {
         return outcome;
     }
 
-    let body = match fetch(&src.url).await {
-        Ok(b) => b,
+    record_attempt(pool, id).await;
+    let have_zone = rpz_path_for(id).exists();
+    // Only ask "changed since?" about a body whose zone is still on disk.
+    let etag = src.etag.as_deref().filter(|_| have_zone);
+    let (text, new_etag, content_type) = match fetch(&http_client(), &src.url, etag).await {
+        Ok(Fetched::NotModified) => {
+            record_unchanged(pool, id).await;
+            outcome.ok = true;
+            outcome.rule_count = src.rule_count;
+            return outcome;
+        }
+        Ok(Fetched::Body {
+            text,
+            etag,
+            content_type,
+        }) => (text, etag, content_type),
         Err(e) => {
             record_error(pool, id, &e).await;
             outcome.error = Some(e);
             return outcome;
         }
     };
+    let body = text.as_bytes();
     outcome.bytes = body.len();
 
     let sha = {
         let mut h = Sha256::new();
-        h.update(&body);
+        h.update(body);
         hex::encode(h.finalize())
     };
     outcome.sha256 = sha.clone();
 
-    if Some(sha.as_str()) == src.last_sha256.as_deref() && rpz_path_for(id).exists() {
+    if Some(sha.as_str()) == src.last_sha256.as_deref() && have_zone {
         record_unchanged(pool, id).await;
         outcome.ok = true;
         outcome.rule_count = src.rule_count;
@@ -1073,9 +1153,9 @@ pub async fn refresh_source(pool: &SqlitePool, id: i64) -> RefreshOutcome {
     }
 
     let zone_body = if src.format == "rpz" {
-        String::from_utf8_lossy(&body).to_string()
+        text.clone()
     } else {
-        let mut domains = parse_body(&body, &src.format);
+        let mut domains = parse_body(body, &src.format);
         for w in load_whitelist(pool).await {
             let w = w.trim().trim_end_matches('.').to_ascii_lowercase();
             domains.remove(&w);
@@ -1092,37 +1172,59 @@ pub async fn refresh_source(pool: &SqlitePool, id: i64) -> RefreshOutcome {
         })
         .count() as i64;
 
+    let prev_rules = if have_zone { src.rule_count } else { 0 };
+    if let Err(e) = check_download(
+        &text,
+        content_type.as_deref(),
+        rule_count,
+        prev_rules,
+        accept_shrink,
+    ) {
+        record_error(pool, id, &e).await;
+        outcome.error = Some(e);
+        return outcome;
+    }
+
     if let Err(e) = atomic_write(&rpz_path_for(id), &zone_body).await {
         record_error(pool, id, &format!("write rpz: {e}")).await;
         outcome.error = Some(format!("write rpz: {e}"));
         return outcome;
     }
 
-    record_success(pool, id, rule_count, &sha).await;
+    record_success(pool, id, rule_count, &sha, new_etag.as_deref()).await;
     outcome.ok = true;
     outcome.rule_count = rule_count;
     outcome
 }
 
-async fn record_success(pool: &SqlitePool, id: i64, rules: i64, sha: &str) {
-    let now = chrono::Utc::now().timestamp();
+async fn record_success(pool: &SqlitePool, id: i64, rules: i64, sha: &str, etag: Option<&str>) {
+    let now = unix_now();
     let _ = sqlx::query(
         r#"
         UPDATE dns_blocklist_source
-           SET last_updated = ?, last_sha256 = ?, rule_count = ?, last_error = NULL
+           SET last_updated = ?, last_sha256 = ?, rule_count = ?, last_error = NULL, etag = ?
          WHERE id = ?
     "#,
     )
     .bind(now)
     .bind(sha)
     .bind(rules)
+    .bind(etag)
     .bind(id)
     .execute(pool)
     .await;
 }
 
+async fn record_attempt(pool: &SqlitePool, id: i64) {
+    let _ = sqlx::query("UPDATE dns_blocklist_source SET last_attempt = ? WHERE id = ?")
+        .bind(unix_now())
+        .bind(id)
+        .execute(pool)
+        .await;
+}
+
 async fn record_unchanged(pool: &SqlitePool, id: i64) {
-    let now = chrono::Utc::now().timestamp();
+    let now = unix_now();
     let _ = sqlx::query(
         "UPDATE dns_blocklist_source SET last_updated = ?, last_error = NULL WHERE id = ?",
     )
@@ -1236,6 +1338,12 @@ pub async fn rebuild_custom_rpz(pool: &SqlitePool) -> std::io::Result<i64> {
 /// `concurrency`), rebuild `custom.rpz`, then reload rDNS once at the end.
 /// Returns immediately with no work if blocklisting is globally disabled
 pub async fn refresh_all(pool: &SqlitePool) -> Vec<RefreshOutcome> {
+    refresh_all_with(pool, true).await
+}
+
+/// [`refresh_all`] for the scheduler: a list that shrank by more than half
+/// is held back until the operator refreshes it by hand
+async fn refresh_all_with(pool: &SqlitePool, accept_shrink: bool) -> Vec<RefreshOutcome> {
     let sched = load_schedule(pool).await;
     if !sched.enabled {
         tracing::debug!("refresh_all: blocklisting globally disabled — skipping");
@@ -1253,7 +1361,7 @@ pub async fn refresh_all(pool: &SqlitePool) -> Vec<RefreshOutcome> {
         let permits = permits.clone();
         handles.push(tokio::spawn(async move {
             let _p = permits.acquire().await.ok();
-            refresh_source(&pool, s.id).await
+            refresh_source_with(&pool, s.id, accept_shrink).await
         }));
     }
 
@@ -1288,6 +1396,35 @@ pub async fn trigger_rdns_reload() -> std::io::Result<String> {
 // Scheduler — owned by the daemon, not the API
 // ============================================================================
 
+/// Retry sources whose last refresh failed at least an hour ago, then
+/// reload rDNS if any of them recovered
+async fn retry_failed(pool: &SqlitePool) {
+    if !load_schedule(pool).await.enabled {
+        return;
+    }
+    let now = unix_now();
+    let due: Vec<i64> = load_all_sources(pool)
+        .await
+        .into_iter()
+        .filter(|s| retry_due(s, now))
+        .map(|s| s.id)
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    tracing::info!(
+        count = due.len(),
+        "blocklist scheduler: retrying failed sources"
+    );
+    let mut recovered = false;
+    for id in due {
+        recovered |= refresh_source_with(pool, id, false).await.ok;
+    }
+    if recovered && let Err(e) = trigger_rdns_reload().await {
+        tracing::warn!("rdns reload failed: {}", e);
+    }
+}
+
 /// Spawn the cron-driven background scheduler. Call this from `aifw-daemon`.
 /// Ticks every 60 s, runs jobs whose next-fire time has passed since the last
 /// tick. Also runs all enabled sources on boot when `on_boot=1`.
@@ -1297,7 +1434,7 @@ pub fn spawn_scheduler(pool: SqlitePool) {
         if sched.on_boot {
             tokio::time::sleep(Duration::from_secs(15)).await;
             tracing::info!("blocklist scheduler: running on-boot refresh");
-            refresh_all(&pool).await;
+            refresh_all_with(&pool, false).await;
         }
 
         let mut last_check = chrono::Utc::now();
@@ -1315,7 +1452,9 @@ pub fn spawn_scheduler(pool: SqlitePool) {
             last_check = now;
             if due > 0 {
                 tracing::info!("blocklist scheduler: cron fire — refreshing all enabled sources");
-                refresh_all(&pool).await;
+                refresh_all_with(&pool, false).await;
+            } else {
+                retry_failed(&pool).await;
             }
         }
     });
@@ -1326,7 +1465,7 @@ mod tests {
     use super::*;
 
     /// SEC-H3 (#288): fetch() must reject SSRF / local-file URLs before it
-    /// ever spawns curl. All cases below fail validation without a network or
+    /// sends anything. All cases below fail validation without a network or
     /// DNS round-trip (bad scheme or literal internal IP).
     #[tokio::test]
     async fn fetch_rejects_unsafe_urls() {
@@ -1337,7 +1476,10 @@ mod tests {
             "https://10.0.0.1/list.txt",
             "https://169.254.169.254/latest/meta-data/",
         ] {
-            assert!(fetch(bad).await.is_err(), "should reject {bad}");
+            assert!(
+                fetch(&http_client(), bad, None).await.is_err(),
+                "should reject {bad}"
+            );
         }
     }
 
@@ -1397,6 +1539,75 @@ mod tests {
         // A third start changes nothing more.
         migrate(&pool).await.unwrap();
         assert_eq!(load_all_sources(&pool).await.len(), all.len());
+    }
+
+    #[test]
+    fn check_download_keeps_the_previous_zone_on_bad_bodies() {
+        let list = "0.0.0.0 a.test\n";
+        assert!(check_download(list, Some("text/plain"), 10, 0, false).is_ok());
+        // Error and login pages, whatever the declared type.
+        for page in ["<!DOCTYPE html><html>", "  <html lang=en>"] {
+            let e = check_download(page, Some("text/plain"), 3, 500, true).unwrap_err();
+            assert!(e.contains("web page"), "{e}");
+        }
+        assert!(check_download("<p>hi</p>", Some("text/html"), 3, 0, true).is_err());
+        // A list that happens to be labelled text/html but isn't markup.
+        assert!(check_download(list, Some("text/html"), 10, 0, false).is_ok());
+        let e = check_download(list, None, 0, 0, true).unwrap_err();
+        assert!(e.contains("no domains"), "{e}");
+    }
+
+    #[test]
+    fn check_download_holds_back_big_shrinks_unless_operator_started() {
+        let list = "a.test\n";
+        let e = check_download(list, None, 400, 1000, false).unwrap_err();
+        assert!(e.contains("shrank from 1000 to 400"), "{e}");
+        assert!(check_download(list, None, 400, 1000, true).is_ok());
+        assert!(
+            check_download(list, None, 500, 1000, false).is_ok(),
+            "half is fine"
+        );
+        assert!(
+            check_download(list, None, 1, 50, false).is_ok(),
+            "small lists"
+        );
+        assert!(
+            check_download(list, None, 1, 0, false).is_ok(),
+            "no zone yet"
+        );
+    }
+
+    #[test]
+    fn failed_sources_are_retried_after_an_hour() {
+        let src = |enabled: bool, err: Option<&str>, attempt: Option<i64>| BlocklistSource {
+            id: 1,
+            name: "x".into(),
+            category: "ads".into(),
+            url: "https://example.com/x".into(),
+            format: "domains".into(),
+            enabled,
+            action: "nxdomain".into(),
+            redirect_ip: None,
+            last_updated: None,
+            last_sha256: None,
+            rule_count: 0,
+            last_error: err.map(str::to_string),
+            built_in: false,
+            last_attempt: attempt,
+            etag: None,
+        };
+        let now = 10_000;
+        assert!(retry_due(
+            &src(true, Some("HTTP 503"), Some(now - 3600)),
+            now
+        ));
+        assert!(retry_due(&src(true, Some("HTTP 503"), None), now));
+        assert!(!retry_due(
+            &src(true, Some("HTTP 503"), Some(now - 60)),
+            now
+        ));
+        assert!(!retry_due(&src(true, None, Some(now - 7200)), now));
+        assert!(!retry_due(&src(false, Some("HTTP 503"), None), now));
     }
 
     #[test]
