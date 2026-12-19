@@ -22,6 +22,8 @@ interface Source {
 interface DnsState {
   enabled: boolean;
   sources: Source[];
+  /** The request failed: show that, not "off" */
+  failed?: boolean;
 }
 
 interface CatalogStatus {
@@ -35,6 +37,8 @@ interface CatalogStatus {
 interface FeedsState {
   plugin: PluginSummary | null;
   status: ThreatFeedsStatusData | null;
+  /** The request failed: show that, not "not available" */
+  failed?: boolean;
 }
 
 /* ---------- Page ---------- */
@@ -49,28 +53,41 @@ export default function ThreatProtectionPage() {
   const [catalog, setCatalog] = useState<CatalogStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // The two cards load independently: one failing must not leave the
+  // other stuck on "Loading…".
   const load = useCallback(async () => {
     setError(null);
-    try {
-      if (canDns) {
-        const [schedule, sources] = await Promise.all([
-          api.get<{ enabled: boolean }>("/api/v1/dns/blocklists/schedule"),
-          api.get<Source[]>("/api/v1/dns/blocklists"),
-        ]);
-        setDns({ enabled: schedule.enabled, sources });
-        setCatalog(await api.get<CatalogStatus>("/api/v1/dns/blocklists/catalog"));
-      }
-      if (canPlugins) {
-        const { plugins } = await listPlugins();
-        const plugin = plugins.find((p) => p.name === "threat-feeds") ?? null;
-        const status = plugin?.state === "running"
-          ? await getPluginStatus<ThreatFeedsStatusData>("threat-feeds")
-          : null;
-        setFeeds({ plugin, status });
-      }
-    } catch (e) {
-      setError(String(e));
-    }
+    const errors: string[] = [];
+    await Promise.all([
+      canDns && (async () => {
+        try {
+          const [schedule, sources, cat] = await Promise.all([
+            api.get<{ enabled: boolean }>("/api/v1/dns/blocklists/schedule"),
+            api.get<Source[]>("/api/v1/dns/blocklists"),
+            api.get<CatalogStatus>("/api/v1/dns/blocklists/catalog"),
+          ]);
+          setDns({ enabled: schedule.enabled, sources });
+          setCatalog(cat);
+        } catch (e) {
+          errors.push(`DNS blocklists: ${String(e)}`);
+          setDns({ enabled: false, sources: [], failed: true });
+        }
+      })(),
+      canPlugins && (async () => {
+        try {
+          const { plugins } = await listPlugins();
+          const plugin = plugins.find((p) => p.name === "threat-feeds") ?? null;
+          const status = plugin?.state === "running"
+            ? await getPluginStatus<ThreatFeedsStatusData>("threat-feeds")
+            : null;
+          setFeeds({ plugin, status });
+        } catch (e) {
+          errors.push(`IP threat feeds: ${String(e)}`);
+          setFeeds({ plugin: null, status: null, failed: true });
+        }
+      })(),
+    ]);
+    if (errors.length) setError(errors.join(" · "));
   }, [canDns, canPlugins]);
 
   useEffect(() => { queueMicrotask(load); }, [load]);
@@ -137,6 +154,7 @@ function Issues({ items }: { items: { key: string; text: string; tone: "bad" | "
 
 function DnsCard({ dns }: { dns: DnsState | null }) {
   if (!dns) return <Panel title="DNS blocklists" ok={null} link="/dns/blocklists/" linkLabel="Blocklists"><Loading /></Panel>;
+  if (dns.failed) return <Panel title="DNS blocklists" ok={null} link="/dns/blocklists/" linkLabel="Blocklists"><LoadFailed /></Panel>;
   const on = dns.sources.filter((s) => s.enabled);
   const failing = on.filter((s) => s.last_error);
   const stale = on.filter((s) => s.stale && !s.last_error);
@@ -166,6 +184,7 @@ function DnsCard({ dns }: { dns: DnsState | null }) {
 function FeedsCard({ feeds }: { feeds: FeedsState | null }) {
   const link = "/plugins/?open=threat-feeds";
   if (!feeds) return <Panel title="IP threat feeds" ok={null} link={link} linkLabel="Threat Intel Feeds"><Loading /></Panel>;
+  if (feeds.failed) return <Panel title="IP threat feeds" ok={null} link={link} linkLabel="Threat Intel Feeds"><LoadFailed /></Panel>;
   const { plugin, status } = feeds;
   if (!plugin) {
     return <Panel title="IP threat feeds" ok={false} link="/plugins/" linkLabel="Plugins"><Issues items={[{ key: "missing", text: "The Threat Intel Feeds plugin isn't available in this build.", tone: "bad" }]} /></Panel>;
@@ -196,6 +215,10 @@ function FeedsCard({ feeds }: { feeds: FeedsState | null }) {
 
 function Loading() {
   return <p className="text-xs text-[var(--text-muted)]">Loading…</p>;
+}
+
+function LoadFailed() {
+  return <p className="text-xs text-red-300">Couldn&apos;t load this. See the error above.</p>;
 }
 
 /** Which feed catalog (the list of lists) is in use, and whether it updates. */

@@ -256,7 +256,9 @@ impl Client {
 
     /// Conditional GET of `url` with extra request `headers` (e.g. a
     /// provider API key), following at most three redirects (each
-    /// re-checked), failing if the body exceeds `max_bytes`.
+    /// re-checked), failing if the body exceeds `max_bytes`. `headers` and
+    /// the `If-None-Match` tag are only sent to the origin of `url`: a
+    /// redirect to another scheme, host or port gets neither.
     pub async fn get_text(
         &self,
         url: &str,
@@ -267,7 +269,10 @@ impl Client {
         let etag = etag.map(str::to_string);
         let headers = headers.to_vec();
         let mut resp = self
-            .send(reqwest::Method::GET, url, move |mut req| {
+            .send(reqwest::Method::GET, url, move |mut req, same_origin| {
+                if !same_origin {
+                    return req;
+                }
                 if let Some(tag) = &etag {
                     req = req.header(reqwest::header::IF_NONE_MATCH, tag);
                 }
@@ -347,7 +352,8 @@ impl Client {
         body: String,
     ) -> Result<reqwest::Response> {
         let headers = headers.to_vec();
-        self.send(reqwest::Method::POST, url, move |mut req| {
+        // POST never follows redirects, so every request is same-origin.
+        self.send(reqwest::Method::POST, url, move |mut req, _| {
             req = req
                 .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(body.clone());
@@ -363,8 +369,11 @@ impl Client {
         &self,
         method: reqwest::Method,
         url: &str,
-        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        build: impl Fn(reqwest::RequestBuilder, bool) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
+        let origin = url::Url::parse(url)
+            .map(|u| u.origin())
+            .map_err(|e| HttpError::Refused(format!("invalid URL: {e}")))?;
         let mut url = url.to_string();
         for hop in 0..=MAX_REDIRECTS {
             let addrs = check_destination(&url, self.allow_private).await?;
@@ -383,7 +392,8 @@ impl Client {
             let client = builder
                 .build()
                 .map_err(|e| HttpError::Failed(format!("http client: {e}")))?;
-            let resp = build(client.request(method.clone(), &url))
+            let same_origin = parsed.origin() == origin;
+            let resp = build(client.request(method.clone(), &url), same_origin)
                 .send()
                 .await
                 .map_err(|e| HttpError::Failed(format!("request failed: {}", redact(e))))?;
@@ -758,6 +768,27 @@ mod tests {
         assert!(validate_auth_header("X-Api-Key").is_ok());
         assert!(validate_auth_header("Host").is_err());
         assert!(validate_auth_header("Bad Header").is_err());
+    }
+
+    #[tokio::test]
+    async fn keys_are_not_forwarded_to_another_origin_on_redirect() {
+        let other = TestServer::bind().await;
+        // Same machine, different host name and port: a different origin.
+        let elsewhere = other.url("/list").replace("127.0.0.1", "localhost");
+        let seen_other = other.run(vec![Reply::body(200, "a.test\n")]);
+        let srv = TestServer::bind().await;
+        let url = srv.url("/list");
+        let seen = srv.run(vec![Reply::redirect(&elsewhere)]);
+        let key = [("Auth-Key".to_string(), "k1".to_string())];
+        lan_client()
+            .get_text(&url, Some("\"e1\""), &key, 1024)
+            .await
+            .unwrap();
+        let first = seen.lock().await[0].0.to_ascii_lowercase();
+        assert!(first.contains("auth-key: k1") && first.contains("if-none-match"));
+        let second = seen_other.lock().await[0].0.to_ascii_lowercase();
+        assert!(!second.contains("auth-key"), "{second}");
+        assert!(!second.contains("if-none-match"), "{second}");
     }
 
     #[tokio::test]

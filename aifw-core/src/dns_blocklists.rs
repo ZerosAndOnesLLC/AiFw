@@ -104,6 +104,9 @@ pub struct BlocklistSource {
     /// Last rDNS hit counter seen for this list's zone
     #[serde(skip)]
     pub hits_seen: Option<i64>,
+    /// The last download shrank by more than half and was held back; only
+    /// a refresh by hand accepts it, so the scheduler doesn't retry it
+    pub held_back: bool,
     /// Enabled, and unchanged (or self-dated) for more than 30 days
     pub stale: bool,
     /// Enabled and tracked for 30 days without blocking anything
@@ -321,6 +324,13 @@ pub async fn migrate(pool: &SqlitePool) -> aifw_common::Result<()> {
         crate::schema::add_column_if_missing(pool, "dns_blocklist_source", column, "INTEGER")
             .await?;
     }
+    crate::schema::add_column_if_missing(
+        pool,
+        "dns_blocklist_source",
+        "held_back",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
     // Rows refreshed before last_changed existed: assume the last refresh
     // was the last change, so they don't all show as stale at once.
     sqlx::query(
@@ -586,7 +596,7 @@ pub fn validate_pattern(p: &str) -> Result<(), String> {
 const DNS_BLOCKLIST_SOURCE_COLUMNS: &str = "id, name, category, url, format, enabled, \
     action, redirect_ip, last_updated, last_sha256, rule_count, last_error, built_in, \
     last_attempt, etag, auth_key, auth_header, last_changed, list_date, unique_count, \
-    last_hit_at, hit_tracking_since, hits_seen";
+    last_hit_at, hit_tracking_since, hits_seen, held_back";
 
 fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
     let mut src = BlocklistSource {
@@ -616,6 +626,7 @@ fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
         last_hit_at: row.get("last_hit_at"),
         hit_tracking_since: row.get("hit_tracking_since"),
         hits_seen: row.get("hits_seen"),
+        held_back: row.get::<Option<i64>, _>("held_back").unwrap_or(0) != 0,
         stale: false,
         idle: false,
     };
@@ -825,6 +836,17 @@ pub async fn update_source(
     validate_format(&format)?;
     validate_action(&action)?;
     validate_redirect_ip(&action, redirect_ip.as_deref())?;
+    // Built-in rows follow the feed catalog, which would put these back on
+    // the next start (and keep sending any key to the catalog's URL).
+    if existing.built_in
+        && (url != existing.url || format != existing.format || category != existing.category)
+    {
+        return Err(
+            "built-in lists follow the feed catalog, so their URL, format and \
+                    category can't be changed; add your own list instead"
+                .into(),
+        );
+    }
 
     // Keys: `None` keeps the stored one, "" clears it.
     let key_changed = req.auth_key.is_some();
@@ -996,13 +1018,31 @@ async fn fetch(
 /// `prev_rules` is the rule count of the zone on disk (0 when none);
 /// `accept_shrink` is set for operator-started refreshes, which take a
 /// shrunken list as deliberate.
+/// Why [`check_download`] refused a download
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rejected {
+    /// Broken download (web page, empty list): retried like any failure
+    Bad(String),
+    /// The list shrank a lot. Only an operator-started refresh accepts it,
+    /// so the scheduler doesn't download it again every hour
+    Shrank(String),
+}
+
+impl Rejected {
+    fn message(&self) -> &str {
+        match self {
+            Self::Bad(m) | Self::Shrank(m) => m,
+        }
+    }
+}
+
 fn check_download(
     text: &str,
     content_type: Option<&str>,
     new_rules: i64,
     prev_rules: i64,
     accept_shrink: bool,
-) -> Result<(), String> {
+) -> Result<(), Rejected> {
     let head: String = text
         .trim_start()
         .chars()
@@ -1013,24 +1053,24 @@ fn check_download(
         || head.starts_with("<html")
         || (content_type == Some("text/html") && head.starts_with('<'));
     if html {
-        return Err(
+        return Err(Rejected::Bad(
             "the server sent a web page, not a list (the list has probably moved or now \
              needs a login); kept the previous version"
                 .into(),
-        );
+        ));
     }
     if new_rules == 0 {
-        return Err(
+        return Err(Rejected::Bad(
             "no domains found in the download (has the list format changed?); kept the \
              previous version"
                 .into(),
-        );
+        ));
     }
     if !accept_shrink && prev_rules >= SHRINK_CHECK_MIN_RULES && new_rules * 2 < prev_rules {
-        return Err(format!(
+        return Err(Rejected::Shrank(format!(
             "list shrank from {prev_rules} to {new_rules} entries; kept the previous version. \
              Refresh it by hand to accept the new list"
-        ));
+        )));
     }
     Ok(())
 }
@@ -1039,6 +1079,7 @@ fn check_download(
 fn retry_due(s: &BlocklistSource, now: i64) -> bool {
     s.enabled
         && s.last_error.is_some()
+        && !s.held_back
         && s.last_attempt
             .is_none_or(|t| now - t >= RETRY_AFTER_FAILURE_SECS)
 }
@@ -1302,8 +1343,10 @@ async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) ->
         return outcome;
     }
 
-    let zone_body = if src.format == "rpz" {
-        text.clone()
+    // Rules = names blocked, never the zone's SOA/NS header lines, so an
+    // empty list counts as 0 and is caught by `check_download`.
+    let (zone_body, rule_count) = if src.format == "rpz" {
+        (text.clone(), rpz_rule_count(&text))
     } else {
         let mut domains = parse_body(body, &src.format);
         for w in load_whitelist(pool).await {
@@ -1311,16 +1354,12 @@ async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) ->
             domains.remove(&w);
         }
         let zone = format!("rpz.blocklist-{id}");
-        build_rpz(&domains, &src.action, src.redirect_ip.as_deref(), &zone)
+        let n = domains.len() as i64;
+        (
+            build_rpz(&domains, &src.action, src.redirect_ip.as_deref(), &zone),
+            n,
+        )
     };
-
-    let rule_count = zone_body
-        .lines()
-        .filter(|l| {
-            let l = l.trim();
-            !l.is_empty() && !l.starts_with(';') && !l.starts_with('$') && !l.starts_with('@')
-        })
-        .count() as i64;
 
     let prev_rules = if have_zone { src.rule_count } else { 0 };
     if let Err(e) = check_download(
@@ -1330,8 +1369,14 @@ async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) ->
         prev_rules,
         accept_shrink,
     ) {
-        record_error(pool, id, &e).await;
-        outcome.error = Some(e);
+        record_error(pool, id, e.message()).await;
+        if matches!(e, Rejected::Shrank(_)) {
+            let _ = sqlx::query("UPDATE dns_blocklist_source SET held_back = 1 WHERE id = ?")
+                .bind(id)
+                .execute(pool)
+                .await;
+        }
+        outcome.error = Some(e.message().to_string());
         return outcome;
     }
 
@@ -1363,7 +1408,8 @@ async fn record_success(
     let _ = sqlx::query(
         r#"
         UPDATE dns_blocklist_source
-           SET last_updated = ?, rule_count = ?, last_error = NULL, etag = ?, list_date = ?,
+           SET last_updated = ?, rule_count = ?, last_error = NULL, held_back = 0, etag = ?,
+               list_date = ?,
                last_changed = CASE WHEN last_sha256 IS ? THEN last_changed ELSE ? END,
                last_sha256 = ?
          WHERE id = ?
@@ -1392,7 +1438,8 @@ async fn record_attempt(pool: &SqlitePool, id: i64) {
 async fn record_unchanged(pool: &SqlitePool, id: i64) {
     let now = unix_now();
     let _ = sqlx::query(
-        "UPDATE dns_blocklist_source SET last_updated = ?, last_error = NULL WHERE id = ?",
+        "UPDATE dns_blocklist_source SET last_updated = ?, last_error = NULL, held_back = 0 \
+         WHERE id = ?",
     )
     .bind(now)
     .bind(id)
@@ -1401,21 +1448,18 @@ async fn record_unchanged(pool: &SqlitePool, id: i64) {
 }
 
 async fn record_error(pool: &SqlitePool, id: i64, err: &str) {
-    let _ = sqlx::query("UPDATE dns_blocklist_source SET last_error = ? WHERE id = ?")
-        .bind(err)
-        .bind(id)
-        .execute(pool)
-        .await;
+    let _ =
+        sqlx::query("UPDATE dns_blocklist_source SET last_error = ?, held_back = 0 WHERE id = ?")
+            .bind(err)
+            .bind(id)
+            .execute(pool)
+            .await;
 }
 
-/// Regenerate `custom.rpz` from the whitelist, admin custom blocks, and
-/// implicit passthrus for enabled DNS host/domain overrides (so overrides
-/// always win over blocklists). Writes the file via sudo install and returns
-/// the number of entries emitted. Does not reload rDNS
-pub async fn rebuild_custom_rpz(pool: &SqlitePool) -> std::io::Result<i64> {
-    let whitelist = load_whitelist(pool).await;
-    let custom = load_custom_blocks(pool).await;
-
+/// Names DNS host and domain overrides make pass every blocklist, as RPZ
+/// patterns (sorted, deduplicated). Written into `custom.rpz` ahead of
+/// everything else, and honoured by [`lookup_domain`].
+async fn override_passthroughs(pool: &SqlitePool) -> Vec<String> {
     // DNS host/domain overrides MUST resolve to the operator's chosen
     // target — a blocklist that happens to match the same name (or a
     // wildcard parent) would silently break internal services. Pull
@@ -1467,6 +1511,18 @@ pub async fn rebuild_custom_rpz(pool: &SqlitePool) -> std::io::Result<i64> {
     }
     implicit.sort();
     implicit.dedup();
+    implicit
+}
+
+/// Regenerate `custom.rpz` from the whitelist, admin custom blocks, and
+/// implicit passthrus for enabled DNS host/domain overrides (so overrides
+/// always win over blocklists). Writes the file via sudo install and returns
+/// the number of entries emitted. Does not reload rDNS
+pub async fn rebuild_custom_rpz(pool: &SqlitePool) -> std::io::Result<i64> {
+    let whitelist = load_whitelist(pool).await;
+    let custom = load_custom_blocks(pool).await;
+
+    let implicit = override_passthroughs(pool).await;
 
     let serial = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1555,6 +1611,14 @@ pub async fn trigger_rdns_reload() -> std::io::Result<String> {
 // ============================================================================
 // Scheduler — owned by the daemon, not the API
 // ============================================================================
+
+/// Records in a raw RPZ zone: lines that start with an owner name.
+/// Header lines (`$TTL`, `@ SOA`, indented `IN NS`) and comments don't count
+fn rpz_rule_count(text: &str) -> i64 {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with(['$', '@', ' ', '\t', ';']))
+        .count() as i64
+}
 
 /// Domains in one RPZ zone file, in file order. Zone files written by
 /// [`build_rpz`] are sorted, which [`unique_counts`] relies on
@@ -1686,7 +1750,8 @@ pub struct LookupResult {
     pub lists: Vec<LookupHit>,
     /// Custom-block pattern that matches, if any
     pub custom_block: Option<String>,
-    /// Whitelist pattern that matches, if any. Whitelisted names pass
+    /// Whitelist pattern, or DNS host/domain override, that matches, if
+    /// any. These names pass every list
     pub whitelisted: Option<String>,
     /// Net result: listed (by a list or custom block) and not whitelisted
     pub blocked: bool,
@@ -1718,10 +1783,17 @@ pub async fn lookup_domain(pool: &SqlitePool, domain: &str) -> Result<LookupResu
     if domain.starts_with("*.") {
         return Err("look up a full name, not a wildcard".into());
     }
-    let whitelisted = load_whitelist(pool)
+    let whitelisted = match override_passthroughs(pool)
         .await
         .into_iter()
-        .find(|p| pattern_matches(p, &domain));
+        .find(|p| pattern_matches(p, &domain))
+    {
+        Some(p) => Some(format!("{p} (DNS override)")),
+        None => load_whitelist(pool)
+            .await
+            .into_iter()
+            .find(|p| pattern_matches(p, &domain)),
+    };
     let custom_block = load_custom_blocks(pool)
         .await
         .into_iter()
@@ -1796,7 +1868,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "strict",
         name: "Strict",
-        description: "Everything in Balanced plus more ad, smart-TV and crypto-mining lists. \
+        description: "Everything in Balanced plus more ad and smart-TV lists. \
                       Expect to whitelist the odd site.",
         sources: &[
             "OISD Big",
@@ -1808,7 +1880,6 @@ pub const PRESETS: &[Preset] = &[
             "AdGuard DNS",
             "EasyList",
             "Smart-TV Tracking",
-            "NoCoin Mining",
         ],
     },
 ];
@@ -2166,6 +2237,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn built_in_lists_keep_their_catalog_url() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        let urlhaus = load_all_sources(&pool)
+            .await
+            .into_iter()
+            .find(|s| s.name == "URLhaus")
+            .unwrap();
+        let upd = |url: Option<&str>, enabled: Option<bool>| UpdateBlocklistSource {
+            name: None,
+            category: None,
+            url: url.map(str::to_string),
+            format: None,
+            enabled,
+            action: None,
+            redirect_ip: None,
+            auth_key: None,
+            auth_header: None,
+        };
+        let e = update_source(
+            &pool,
+            urlhaus.id,
+            upd(Some("https://mirror.example/h"), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("feed catalog"), "{e}");
+        // Other edits still work, and re-sending the same URL is fine.
+        let s = update_source(&pool, urlhaus.id, upd(Some(&urlhaus.url), Some(true)))
+            .await
+            .unwrap();
+        assert!(s.enabled);
+    }
+
+    #[tokio::test]
     async fn changing_the_url_forgets_the_old_lists_etag_and_hash() {
         let pool = memory_pool().await;
         migrate(&pool).await.unwrap();
@@ -2380,7 +2486,7 @@ mod tests {
         let custom = create_source(&pool, custom).await.unwrap();
 
         let on = apply_preset(&pool, "strict").await.unwrap();
-        assert_eq!(on.len(), 10);
+        assert_eq!(on.len(), 9);
         let on = apply_preset(&pool, "basic").await.unwrap();
         assert_eq!(on.len(), 3);
         let all = load_all_sources(&pool).await;
@@ -2416,6 +2522,23 @@ mod tests {
         assert!(r.blocked && r.lists.is_empty());
         let r = lookup_domain(&pool, "ok.tracker.test").await.unwrap();
         assert!(!r.blocked && r.whitelisted.is_some());
+        // A domain override passes the whole zone, like rDNS does.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS dns_domain_overrides (domain TEXT, enabled INTEGER)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO dns_domain_overrides VALUES ('tracker.test', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = lookup_domain(&pool, "ads.tracker.test").await.unwrap();
+        assert!(!r.blocked, "{r:?}");
+        assert_eq!(
+            r.whitelisted.as_deref(),
+            Some("*.tracker.test (DNS override)")
+        );
         assert!(!lookup_domain(&pool, "clean.test").await.unwrap().blocked);
         assert!(lookup_domain(&pool, "*.tracker.test").await.is_err());
         assert!(lookup_domain(&pool, "not a domain").await.is_err());
@@ -2444,26 +2567,37 @@ mod tests {
     }
 
     #[test]
+    fn rule_counts_skip_zone_headers() {
+        let empty = build_rpz(&HashSet::new(), "nxdomain", None, "z");
+        assert_eq!(rpz_rule_count(&empty), 0, "{empty}");
+        let one: HashSet<String> = ["a.test".to_string()].into_iter().collect();
+        assert_eq!(rpz_rule_count(&build_rpz(&one, "nxdomain", None, "z")), 1);
+        let raw = "$TTL 300\n@ IN SOA a. b. 1 1 1 1 1\n  IN NS localhost.\n; c\n*.x.test CNAME .\n";
+        assert_eq!(rpz_rule_count(raw), 1);
+    }
+
+    #[test]
     fn check_download_keeps_the_previous_zone_on_bad_bodies() {
         let list = "0.0.0.0 a.test\n";
         assert!(check_download(list, Some("text/plain"), 10, 0, false).is_ok());
         // Error and login pages, whatever the declared type.
         for page in ["<!DOCTYPE html><html>", "  <html lang=en>"] {
             let e = check_download(page, Some("text/plain"), 3, 500, true).unwrap_err();
-            assert!(e.contains("web page"), "{e}");
+            assert!(matches!(e, Rejected::Bad(_)) && e.message().contains("web page"));
         }
         assert!(check_download("<p>hi</p>", Some("text/html"), 3, 0, true).is_err());
         // A list that happens to be labelled text/html but isn't markup.
         assert!(check_download(list, Some("text/html"), 10, 0, false).is_ok());
         let e = check_download(list, None, 0, 0, true).unwrap_err();
-        assert!(e.contains("no domains"), "{e}");
+        assert!(e.message().contains("no domains"), "{e:?}");
     }
 
     #[test]
     fn check_download_holds_back_big_shrinks_unless_operator_started() {
         let list = "a.test\n";
         let e = check_download(list, None, 400, 1000, false).unwrap_err();
-        assert!(e.contains("shrank from 1000 to 400"), "{e}");
+        assert!(matches!(e, Rejected::Shrank(_)), "{e:?}");
+        assert!(e.message().contains("shrank from 1000 to 400"), "{e:?}");
         assert!(check_download(list, None, 400, 1000, true).is_ok());
         assert!(
             check_download(list, None, 500, 1000, false).is_ok(),
@@ -2506,6 +2640,7 @@ mod tests {
             last_hit_at: None,
             hit_tracking_since: None,
             hits_seen: None,
+            held_back: false,
             stale: false,
             idle: false,
         };
@@ -2521,6 +2656,12 @@ mod tests {
         ));
         assert!(!retry_due(&src(true, None, Some(now - 7200)), now));
         assert!(!retry_due(&src(false, Some("HTTP 503"), None), now));
+        let mut held = src(true, Some("list shrank"), Some(now - 7200));
+        held.held_back = true;
+        assert!(
+            !retry_due(&held, now),
+            "only a refresh by hand accepts a shrink"
+        );
     }
 
     #[test]

@@ -33,9 +33,13 @@ jobs:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       # Sign the feed catalog (#780) with the ML-DSA-65 key held only in
-      # this secret. Without the secret no .sig is published, and installs
-      # keep using the catalog built into their release. The tool checks
-      # the catalog parses before signing.
+      # the AIFW_CATALOG_SIGNING_SEED secret. The tool is compiled first, in
+      # a step that never sees the secret, so no dependency build script
+      # runs with it. Without the secret no .sig is published, and installs
+      # keep using the catalog built into their release.
+      - name: Build catalog signer
+        run: cargo build --release -q -p aifw-catalog --bin aifw-catalog-sign
+
       - name: Sign feed catalog
         env:
           AIFW_CATALOG_SIGNING_SEED: ${{ secrets.AIFW_CATALOG_SIGNING_SEED }}
@@ -45,11 +49,15 @@ jobs:
             echo "::notice::AIFW_CATALOG_SIGNING_SEED not set; catalog published unsigned"
             exit 0
           fi
-          cargo run --release -q -p aifw-catalog --bin aifw-catalog-sign -- \
-            sign docs/catalog/v1/catalog.json "${AIFW_CATALOG_KEY_ID:-catalog-1}" \
-            > docs/catalog/v1/catalog.json.sig
-          cargo run --release -q -p aifw-catalog --bin aifw-catalog-sign -- \
-            verify docs/catalog/v1/catalog.json docs/catalog/v1/catalog.json.sig
+          ./target/release/aifw-catalog-sign sign docs/catalog/v1/catalog.json \
+            "${AIFW_CATALOG_KEY_ID:-catalog-1}" > docs/catalog/v1/catalog.json.sig
+
+      - name: Verify catalog signature
+        run: |
+          if [ -f docs/catalog/v1/catalog.json.sig ]; then
+            ./target/release/aifw-catalog-sign verify docs/catalog/v1/catalog.json \
+              docs/catalog/v1/catalog.json.sig
+          fi
 
       - name: Build Jekyll
         working-directory: docs

@@ -110,6 +110,11 @@ struct FeedMeta {
     /// The date the feed declares in its own header, as a Unix timestamp
     #[serde(default)]
     list_date: Option<i64>,
+    /// The URL (as configured, key placeholder unexpanded) this state is
+    /// for. When the catalog moves a feed, the old ETag and schedule no
+    /// longer apply
+    #[serde(default)]
+    url: Option<String>,
 }
 
 impl FeedMeta {
@@ -326,7 +331,12 @@ impl Inner {
         let mut state = self.state.lock().await;
         for src in &self.cfg.sources {
             if let Some(meta) = ctx.kv_get_json::<FeedMeta>(&meta_key(&src.id)).await? {
-                state.meta.insert(src.id.clone(), meta);
+                // The feed moved: download from the new URL now, without the
+                // old URL's ETag. The old list stays in use until then.
+                let moved = meta.url.as_deref().is_some_and(|u| u != src.url);
+                if !moved {
+                    state.meta.insert(src.id.clone(), meta);
+                }
             }
             if let Some(list) = ctx.kv_get(&list_key(&src.id)).await? {
                 state.lists.insert(src.id.clone(), decode_list(&list));
@@ -383,6 +393,7 @@ impl Inner {
             .await;
 
         meta.last_attempt = Some(now);
+        meta.url = Some(src.url.clone());
         let mut new_list = None;
         let result = match outcome {
             Ok(Fetched::NotModified) => {
@@ -522,15 +533,24 @@ impl Plugin for ThreatFeeds {
     }
 
     fn settings_schema(&self) -> Vec<SettingField> {
-        let catalog = feeds::catalog();
+        let catalog = feeds::with_retired();
+        // Retired feeds stay selectable values (so a stored selection that
+        // includes one stays valid) but say they no longer do anything.
         let feed_options = catalog
             .iter()
-            .map(|f| SelectOption::new(&f.id, &f.name).help(&f.description))
+            .map(|(f, retired)| {
+                if *retired {
+                    SelectOption::new(&f.id, &format!("{} (retired)", f.name))
+                        .help("No longer offered or downloaded. Untick it.")
+                } else {
+                    SelectOption::new(&f.id, &f.name).help(&f.description)
+                }
+            })
             .collect();
         let defaults: Vec<&str> = catalog
             .iter()
-            .filter(|f| f.default_on)
-            .map(|f| f.id.as_str())
+            .filter(|(f, _)| f.default_on)
+            .map(|(f, _)| f.id.as_str())
             .collect();
         vec![
             SettingField::multi_select("feeds", "Feeds", feed_options, &defaults)
@@ -867,6 +887,57 @@ mod tests {
         let back: FeedMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back.last_attempt, m.last_attempt);
         assert_eq!(iso(m.last_success).as_deref(), Some("2026-12-19T19:30:42Z"));
+    }
+
+    #[tokio::test]
+    async fn a_moved_feed_forgets_its_old_etag_and_schedule() {
+        let t = PluginContext::for_tests(NAME).await;
+        let ctx = &t.ctx;
+        let fresh = |url: Option<&str>| FeedMeta {
+            etag: Some("\"old\"".into()),
+            last_attempt: Some(OffsetDateTime::now_utc()),
+            last_success: Some(OffsetDateTime::now_utc()),
+            entries: 1,
+            url: url.map(str::to_string),
+            ..Default::default()
+        };
+        let dshield = feeds::find("dshield").unwrap();
+        ctx.kv_set("list:dshield", "50.16.16.211/32\n")
+            .await
+            .unwrap();
+        ctx.kv_set_json(
+            &meta_key("dshield"),
+            &fresh(Some("https://old.example/block.txt")),
+        )
+        .await
+        .unwrap();
+        ctx.kv_set("list:spamhaus-drop", "1.2.3.0/24\n")
+            .await
+            .unwrap();
+        // State saved before URLs were recorded is kept.
+        ctx.kv_set_json(&meta_key("spamhaus-drop"), &fresh(None))
+            .await
+            .unwrap();
+        let cfg = config(&settings(json!({"feeds": ["dshield", "spamhaus-drop"]}))).unwrap();
+        let inner = Inner {
+            client: http::Client::new(NAME, FETCH_TIMEOUT, false),
+            cfg,
+            state: Mutex::new(State::default()),
+            refreshing: AtomicBool::new(false),
+        };
+        inner.load(ctx).await.unwrap();
+        let state = inner.state.lock().await;
+        assert!(
+            !state.meta.contains_key("dshield"),
+            "moved: due now, no ETag"
+        );
+        assert!(
+            state.lists.contains_key("dshield"),
+            "old list kept meanwhile"
+        );
+        assert!(state.meta.contains_key("spamhaus-drop"));
+        assert!(inner.any_due(&state, OffsetDateTime::now_utc()));
+        assert_ne!(dshield.url, "https://old.example/block.txt");
     }
 
     /// Mark every default feed as freshly fetched so no download is due

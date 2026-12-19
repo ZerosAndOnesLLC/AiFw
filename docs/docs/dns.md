@@ -119,11 +119,13 @@ Downloads must use a public `https://` URL. AiFw sends the list's last `ETag`, s
 
 ### Presets
 
-Instead of picking lists one by one, apply a preset: **Basic** (StevenBlack, URLhaus, Phishing Army), **Balanced** (OISD Big, URLhaus, Prigent Malware, Phishing Army, EasyPrivacy) or **Strict** (Balanced plus StevenBlack, AdGuard DNS, EasyList, Smart-TV and NoCoin). A preset turns its built-in lists on and every other built-in list off; lists you added are left alone. Adult and social lists are never part of a preset. From the CLI: `aifw dns blocklists preset balanced`.
+Instead of picking lists one by one, apply a preset: **Basic** (StevenBlack, URLhaus, Phishing Army), **Balanced** (OISD Big, URLhaus, Prigent Malware, Phishing Army, EasyPrivacy) or **Strict** (Balanced plus StevenBlack, AdGuard DNS, EasyList and Smart-TV). A preset turns its built-in lists on and every other built-in list off; lists you added are left alone. Adult and social lists are never part of a preset. From the CLI: `aifw dns blocklists preset balanced`.
 
 ### Why is this blocked?
 
-`GET /api/v1/dns/blocklists/lookup?domain=ads.example.com` (or **Look up a domain** in the UI, or `aifw dns blocklists lookup ads.example.com`) names every enabled list containing the domain, and any custom-block or whitelist pattern that matches. Whitelisted names pass.
+`GET /api/v1/dns/blocklists/lookup?domain=ads.example.com` (or **Why is this blocked?** in the UI, or `aifw dns blocklists lookup ads.example.com`) names every enabled list containing the domain, and any custom-block or whitelist pattern that matches. Whitelisted names, and names covered by a DNS host or domain override, pass.
+
+Built-in lists follow the feed catalog, so their URL, format and category can't be edited; to use a different mirror, add your own list. A list that shrank by more than half on a scheduled refresh is held back, not retried, until you refresh it by hand.
 
 ### List health
 

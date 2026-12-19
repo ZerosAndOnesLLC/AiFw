@@ -203,17 +203,18 @@ pub fn spawn_updater(pool: SqlitePool) {
 }
 
 /// Other processes (the API): pick up catalogs the daemon applied, and
-/// run `on_change` after each one
+/// run `on_change(previous, new)` after each one
 pub fn spawn_reloader<F, Fut>(pool: SqlitePool, on_change: F)
 where
-    F: Fn() -> Fut + Send + 'static,
+    F: Fn(Arc<Catalog>, Arc<Catalog>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(RELOAD_EVERY).await;
+            let previous = current();
             if reload(&pool).await {
-                on_change().await;
+                on_change(previous, current()).await;
             }
         }
     });

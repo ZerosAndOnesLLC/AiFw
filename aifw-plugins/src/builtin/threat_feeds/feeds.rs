@@ -39,24 +39,36 @@ pub struct Feed {
     pub default_on: bool,
 }
 
-/// Every feed currently offered. Ids are stored in operator settings —
-/// the catalog never renames one; it retires it instead, and a retired
-/// feed is simply no longer offered or downloaded.
-pub fn catalog() -> Vec<Feed> {
+/// Every feed in the catalog with whether it is retired. Ids are stored
+/// in operator settings: the catalog never renames one, it retires it, and
+/// a retired id must stay a valid setting value so a stored selection that
+/// includes it isn't rejected (which would reset it to the defaults).
+pub fn with_retired() -> Vec<(Feed, bool)> {
     aifw_core::feed_catalog::current()
         .threat_feeds
         .iter()
-        .filter(|f| !f.retired)
         .filter_map(|f| {
-            Some(Feed {
-                id: f.id.clone(),
-                name: f.name.clone(),
-                url: f.url.clone(),
-                format: Format::from_catalog(&f.format)?,
-                description: f.description.clone(),
-                default_on: f.default_on,
-            })
+            Some((
+                Feed {
+                    id: f.id.clone(),
+                    name: f.name.clone(),
+                    url: f.url.clone(),
+                    format: Format::from_catalog(&f.format)?,
+                    description: f.description.clone(),
+                    default_on: f.default_on && !f.retired,
+                },
+                f.retired,
+            ))
         })
+        .collect()
+}
+
+/// Every feed currently offered and downloaded (retired feeds left out).
+pub fn catalog() -> Vec<Feed> {
+    with_retired()
+        .into_iter()
+        .filter(|(_, retired)| !retired)
+        .map(|(f, _)| f)
         .collect()
 }
 

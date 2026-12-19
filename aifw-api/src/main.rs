@@ -1885,13 +1885,18 @@ async fn async_main() -> anyhow::Result<()> {
     // Start enabled plugins and their event bridges (timer, audit log, …).
     plugins::start(state.clone()).await;
 
-    // The daemon applies newer signed feed catalogs; follow them here and
-    // restart the threat-feeds plugin so changed feed URLs take effect.
+    // The daemon applies newer signed feed catalogs; follow them here. When
+    // the threat-feed part changed, rebuild the threat-feeds settings and
+    // restart it so moved, added and retired feeds take effect. (A restart
+    // briefly empties its pf table, so DNS-only changes don't trigger one.)
     {
         let mgr = state.plugin_manager.clone();
-        aifw_core::feed_catalog::spawn_reloader(state.pool.clone(), move || {
+        aifw_core::feed_catalog::spawn_reloader(state.pool.clone(), move |previous, new| {
             let mgr = mgr.clone();
             async move {
+                if previous.threat_feeds == new.threat_feeds {
+                    return;
+                }
                 if let Err(e) = mgr.restart("threat-feeds").await {
                     tracing::warn!("restart threat-feeds after catalog update: {e}");
                 }

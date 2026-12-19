@@ -75,7 +75,7 @@ export function LookupPanel() {
             </div>
           )}
           {result.custom_block && <div className="text-xs text-[var(--text-muted)]">Custom block: <code>{result.custom_block}</code></div>}
-          {result.whitelisted && <div className="text-xs text-emerald-300">Allowed by whitelist pattern <code>{result.whitelisted}</code></div>}
+          {result.whitelisted && <div className="text-xs text-emerald-300">Allowed by <code>{result.whitelisted}</code></div>}
           {result.blocked && (
             allowed
               ? <div className="text-xs text-emerald-400">Added to the whitelist. It passes from now on.</div>

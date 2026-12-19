@@ -32,6 +32,7 @@ interface BlocklistSource {
   unique_count: number | null;
   last_hit_at: number | null;
   hit_tracking_since: number | null;
+  held_back: boolean;
   stale: boolean;
   idle: boolean;
 }
@@ -369,7 +370,12 @@ function SourcesTab() {
       await api.post("/api/v1/dns/blocklists/preset", { id: p.id });
       const outs = await api.post<RefreshOutcome[]>("/api/v1/dns/blocklists/refresh-all");
       const ok = outs.filter((o) => o.ok).length;
-      showToast(`${p.name} preset applied: ${ok}/${outs.length} lists downloaded`, ok === outs.length);
+      if (outs.length === 0) {
+        // refresh-all does nothing while blocklisting is switched off.
+        showToast(`${p.name} preset applied. Turn DNS blocklisting on to download the lists.`, false);
+      } else {
+        showToast(`${p.name} preset applied: ${ok}/${outs.length} lists downloaded`, ok === outs.length);
+      }
     } catch (e) {
       showToast(String(e), false);
     } finally {
@@ -455,7 +461,7 @@ function SourcesTab() {
                     {s.last_error && (
                       <div className="text-[10px] text-red-400">
                         ⚠ {s.last_error}
-                        {s.enabled && <span className="text-[var(--text-muted)]"> · retried automatically within the hour</span>}
+                        {s.enabled && !s.held_back && <span className="text-[var(--text-muted)]"> · retried automatically within the hour</span>}
                       </div>
                     )}
                   </td>
