@@ -94,6 +94,7 @@ pub async fn refresh_one(
     let outcome = bl::refresh_source(&state.pool, id).await;
     if outcome.ok {
         let _ = bl::trigger_rdns_reload().await;
+        bl::update_unique_counts(&state.pool).await;
     }
     Json(outcome)
 }
@@ -129,6 +130,55 @@ pub async fn set_enabled(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::json!({ "enabled": req.enabled })))
+}
+
+// ---- lookup / presets ----
+
+#[derive(Debug, Deserialize)]
+pub struct LookupQuery {
+    pub domain: String,
+}
+
+/// `GET /api/v1/dns/blocklists/lookup?domain=` — which lists block a name
+pub async fn lookup(
+    State(state): State<AppState>,
+    Query(q): Query<LookupQuery>,
+) -> Result<Json<bl::LookupResult>, (StatusCode, String)> {
+    bl::lookup_domain(&state.pool, &q.domain)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// `GET /api/v1/dns/blocklists/presets`
+pub async fn list_presets() -> Json<&'static [bl::Preset]> {
+    Json(bl::PRESETS)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PresetRequest {
+    pub id: String,
+}
+
+/// `POST /api/v1/dns/blocklists/preset` — enable a preset's built-in lists.
+/// The UI refreshes afterwards
+pub async fn apply_preset(
+    State(state): State<AppState>,
+    Json(req): Json<PresetRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let enabled = bl::apply_preset(&state.pool, &req.id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(
+        serde_json::json!({ "preset": req.id, "enabled": enabled }),
+    ))
+}
+
+/// `GET /api/v1/dns/blocklists/catalog` — which feed catalog is in use
+pub async fn catalog_status(
+    State(state): State<AppState>,
+) -> Json<aifw_core::feed_catalog::CatalogStatus> {
+    Json(aifw_core::feed_catalog::status(&state.pool).await)
 }
 
 // ---- whitelist / custom blocks ----

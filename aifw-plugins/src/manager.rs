@@ -108,7 +108,10 @@ struct Running {
 struct Entry {
     plugin: Arc<dyn Plugin>,
     info: PluginInfo,
-    schema: Vec<SettingField>,
+    /// Settings schema. Rebuilt by [`PluginManager::restart`], since a
+    /// schema can depend on data that changes at runtime (the threat-feeds
+    /// options come from the live feed catalog)
+    schema: RwLock<Arc<Vec<SettingField>>>,
     actions: Vec<ActionInfo>,
     ctx: PluginContext,
     stats: Stats,
@@ -121,6 +124,20 @@ struct Entry {
 }
 
 impl Entry {
+    /// The current settings schema
+    fn schema(&self) -> Arc<Vec<SettingField>> {
+        self.schema
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Ask the plugin for its schema again
+    fn refresh_schema(&self) {
+        let fresh = Arc::new(self.plugin.settings_schema());
+        *self.schema.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+    }
+
     fn running(&self) -> Option<Running> {
         self.running
             .read()
@@ -278,7 +295,7 @@ impl PluginManager {
             }
             let entry = Entry {
                 ctx: PluginContext::new(&info.name, pf.clone(), pool.clone(), rules.clone()),
-                schema: plugin.settings_schema(),
+                schema: RwLock::new(Arc::new(plugin.settings_schema())),
                 actions: plugin.actions(),
                 plugin,
                 info: info.clone(),
@@ -316,8 +333,8 @@ impl PluginManager {
     }
 
     /// Settings schema of a registered plugin.
-    pub fn schema(&self, name: &str) -> Result<&[SettingField]> {
-        Ok(&self.core.entry(name)?.schema)
+    pub fn schema(&self, name: &str) -> Result<Arc<Vec<SettingField>>> {
+        Ok(self.core.entry(name)?.schema())
     }
 
     // ---- lifecycle --------------------------------------------------------
@@ -356,6 +373,17 @@ impl PluginManager {
                 self.core.apply_locked(entry, &mut life).await;
             }
         }
+    }
+
+    /// Rebuild a plugin's settings schema and restart it with its stored
+    /// config, e.g. after the feed catalog it reads changed. A disabled
+    /// plugin stays stopped
+    pub async fn restart(&self, name: &str) -> Result<()> {
+        let entry = self.core.entry(name)?.clone();
+        let mut life = entry.life.lock().await;
+        entry.refresh_schema();
+        self.core.apply_locked(&entry, &mut life).await;
+        Ok(())
     }
 
     // ---- operator changes ---------------------------------------------
@@ -658,7 +686,7 @@ impl Core {
     }
 
     async fn start_locked(&self, entry: &Arc<Entry>, cfg: &StoredConfig) {
-        let settings = schema::effective(&entry.schema, &cfg.values, &cfg.secrets);
+        let settings = schema::effective(&entry.schema(), &cfg.values, &cfg.secrets);
         let plugin = entry.plugin.clone();
         let ctx = entry.ctx.clone();
         let result = match plugin.validate_settings(&settings) {
@@ -793,10 +821,11 @@ impl Core {
 
     async fn detail(&self, entry: &Entry) -> Result<PluginDetail> {
         let cfg = self.store.load(&entry.info.name).await?;
-        let effective = schema::effective(&entry.schema, &cfg.values, &Map::new());
+        let effective = schema::effective(&entry.schema(), &cfg.values, &Map::new());
         let mut effective = effective.into_map();
         let mut secrets_set = Vec::new();
-        for f in entry.schema.iter().filter(|f| f.secret) {
+        let fields = entry.schema();
+        for f in fields.iter().filter(|f| f.secret) {
             effective.remove(&f.key);
             if cfg
                 .secrets
@@ -809,7 +838,7 @@ impl Core {
         }
         Ok(PluginDetail {
             summary: self.summary(entry),
-            schema: entry.schema.clone(),
+            schema: fields.as_ref().clone(),
             values: cfg.values,
             effective,
             secrets_set,

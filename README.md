@@ -82,6 +82,7 @@ High-performance firewall for FreeBSD built in Rust on top of pf. Optional AI-as
 - **VPN integration** — WireGuard tunnels + peers (a preshared key is generated for every new peer as post-quantum protection), and IKEv2 site-to-site IPsec (tunnel mode, PSK or X.509 auth, NAT-T, opt-in post-quantum ML-KEM hybrid key exchange with strongSwan 6 peers) powered by strongSwan
 - **Geo-IP filtering** — country blocks (inbound/outbound) and allow-lists from GeoLite2, enforced on the WAN ahead of the firewall rules, with blocked-traffic counters
 - **TLS inspection** — JA3/JA3S fingerprinting, SNI filtering, cert validation, version enforcement
+- **DNS blocklists** — curated ad/tracker/malware/phishing lists turned into RPZ zones for rDNS, with Basic/Balanced/Strict presets, a "why is this blocked?" lookup with one-click allow, per-list health (stale, failing, no hits in 30 days, unique entries), conditional downloads that keep the last good copy, optional per-list API keys stored encrypted, and a signed (ML-DSA-65) feed catalog that fixes moved or dead lists without a release ([docs](docs/docs/dns.md))
 - **Plugins** — built-in Threat Intel Feeds (Spamhaus/abuse.ch/DShield blocklists into pf) and Notifier (ntfy/Discord/Slack/Telegram/webhook alerts); native Rust plugin API with event hooks, typed settings and a sandboxed pf context ([guide](docs/plugins.md))
 - **High availability (active-passive pair, beta)** — Two AiFw nodes share CARP virtual IPs and pfsync state, with preemption, reason-tracked demotion, a boot hold until state sync completes, persistent maintenance mode, peer health and split-brain detection. Designed so TCP sessions survive a master reboot; automated two-node validation is tracked in #534. See [docs/ha.md](docs/ha.md) for setup, ops, and failure modes.
 - **Remote syslog** — forward pf packet logs, IDS alerts, and app logs to a syslog server/SIEM (UDP/TCP, BSD or RFC 5424, per-category toggles, optional local-storage off)
@@ -205,6 +206,7 @@ NextJS application with 11 pages:
 - **Rules / NAT** — full CRUD with inline forms
 - **Connections** — auto-refreshing live state table
 - **Threats** — AI detection timeline, severity scoring, auto-response history *(WIP — AI module is experimental)*
+- **Threat Protection** — DNS blocklist and IP threat-feed health on one page
 - **Geo-IP** — country blocks and allow-list, policy + blocked traffic, address check
 - **VPN** — WireGuard tunnels + peers, IKEv2 IPsec site-to-site tunnels
 - **Cluster** — CARP VIPs, pfsync, node health, health checks, HA dashboard (per-VHID kernel state, demotion, maintenance mode, split brain)

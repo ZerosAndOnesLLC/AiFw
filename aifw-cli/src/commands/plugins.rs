@@ -31,7 +31,7 @@ pub enum PluginsCmd {
     #[command(after_help = "\
 EXAMPLES:
     # Refresh threat feeds every 6 hours from two lists
-    aifw plugins set threat-feeds refresh_hours=6 feeds=spamhaus-drop,feodo
+    aifw plugins set threat-feeds refresh_hours=6 feeds=spamhaus-drop,dshield
 
     # Never block an upstream partner's network
     aifw plugins set threat-feeds allowlist=198.51.100.0/24

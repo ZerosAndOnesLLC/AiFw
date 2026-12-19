@@ -32,6 +32,7 @@ const navItems: NavItem[] = [
       { href: "/connections", label: "Connections", permission: "connections:view" },
       { href: "/blocked", label: "Blocked Traffic", permission: "connections:view" },
       { href: "/threats", label: "Threats", permission: "ids:read" },
+      { href: "/threat-protection", label: "Threat Protection", permission: "dns:read" },
       { href: "/logs", label: "Logs", permission: "logs:view" },
     ],
   },

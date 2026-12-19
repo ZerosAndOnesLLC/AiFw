@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { LoaderCircle, Puzzle } from "lucide-react";
 import Card from "@/components/Card";
 import { useAuth } from "@/context/AuthContext";
@@ -22,6 +22,12 @@ export default function PluginsPage() {
   const { plugins, hooks, loading, loadError, busy, feedback, refresh, upsert, setEnabled } =
     usePlugins();
   const [open, setOpen] = useState<Open | null>(null);
+
+  // Deep link: /plugins/?open=<name> opens that plugin's overview.
+  useEffect(() => {
+    const name = new URLSearchParams(window.location.search).get("open");
+    if (name) queueMicrotask(() => setOpen({ name, tab: "overview" }));
+  }, []);
 
   const running = plugins.filter((p) => p.state === "running").length;
   const errored = plugins.filter((p) => p.state === "error").length;

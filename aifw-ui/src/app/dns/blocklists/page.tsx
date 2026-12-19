@@ -4,6 +4,9 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import Help, { HelpBanner } from "../Help";
 import { api } from "@/lib/api";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { LookupPanel } from "./components/LookupPanel";
+import { PresetPanel } from "./components/PresetPanel";
+import type { Preset } from "./components/types";
 
 /* ---------- Types ---------- */
 
@@ -21,6 +24,17 @@ interface BlocklistSource {
   rule_count: number;
   last_error: string | null;
   built_in: boolean;
+  last_attempt: number | null;
+  has_auth_key: boolean;
+  auth_header: string | null;
+  last_changed: number | null;
+  list_date: number | null;
+  unique_count: number | null;
+  last_hit_at: number | null;
+  hit_tracking_since: number | null;
+  held_back: boolean;
+  stale: boolean;
+  idle: boolean;
 }
 
 interface BlocklistSchedule {
@@ -58,6 +72,23 @@ function fmtNum(n: number): string {
   return new Intl.NumberFormat().format(n);
 }
 
+function fmtDate(t: number | null): string {
+  return t ? new Date(t * 1000).toLocaleDateString() : "unknown";
+}
+
+function staleReason(s: BlocklistSource): string {
+  const parts: string[] = [];
+  if (s.list_date) parts.push(`the list says it was last updated ${fmtDate(s.list_date)}`);
+  if (s.last_changed) parts.push(`its contents last changed ${fmtDate(s.last_changed)}`);
+  return `Out of date: ${parts.join("; ") || "no recent changes"}. It may no longer be maintained.`;
+}
+
+function idleReason(s: BlocklistSource): string {
+  return s.last_hit_at
+    ? `No blocks since ${fmtDate(s.last_hit_at)}. Turning it off would cost nothing.`
+    : `No blocks since tracking started ${fmtDate(s.hit_tracking_since)}. Turning it off would cost nothing.`;
+}
+
 const DOMAIN_RE = /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const URL_RE = /^https?:\/\/[^\s]+$/i;
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -73,6 +104,32 @@ function validateUrl(u: string): string | null {
   if (!u.trim()) return "required";
   if (!URL_RE.test(u.trim())) return "must be http:// or https://";
   return null;
+}
+
+const AUTH_PLACEHOLDER = "{auth_key}";
+const HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
+const KEY_RE = /^[\x21-\x7e]{1,512}$/;
+
+/** Key fields for a source. `keySet` is whether a key is already stored. */
+function validateAuth(url: string, key: string, header: string, keySet: boolean): { key: string | null; header: string | null } {
+  return {
+    key: key && !KEY_RE.test(key)
+      ? "visible characters only, no spaces"
+      : url.includes(AUTH_PLACEHOLDER) && !key && !keySet
+        ? `the URL contains ${AUTH_PLACEHOLDER}, so a key is required`
+        : null,
+    header: header.trim() && !HEADER_RE.test(header.trim()) ? "letters, digits and dashes only" : null,
+  };
+}
+
+function AuthHelp() {
+  return (
+    <Help title="Provider API key" size="xs">
+      <p>For lists that need a key. Put <code>{AUTH_PLACEHOLDER}</code> in the URL where the key goes
+        (abuse.ch: <code>…/v2/files/exports/{AUTH_PLACEHOLDER}/…</code>), or name a header to send it in.</p>
+      <p>The key is stored encrypted and is never shown again.</p>
+    </Help>
+  );
 }
 
 function validateRedirectIp(ip: string): string | null {
@@ -220,6 +277,7 @@ function SourcesTab() {
   const [refreshingId, setRefreshingId] = useState<number | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
+  const [keyFor, setKeyFor] = useState<BlocklistSource | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
   const reload = useCallback(async () => {
@@ -305,8 +363,33 @@ function SourcesTab() {
     return g;
   }, [sources]);
 
+  async function applyPreset(p: Preset) {
+    if (!confirm(`Apply the ${p.name} preset? These built-in lists are turned on: ${p.sources.join(", ")}. Every other built-in list is turned off. Lists you added stay as they are.`)) return;
+    setRefreshingAll(true);
+    try {
+      await api.post("/api/v1/dns/blocklists/preset", { id: p.id });
+      const outs = await api.post<RefreshOutcome[]>("/api/v1/dns/blocklists/refresh-all");
+      const ok = outs.filter((o) => o.ok).length;
+      if (outs.length === 0) {
+        // refresh-all does nothing while blocklisting is switched off.
+        showToast(`${p.name} preset applied. Turn DNS blocklisting on to download the lists.`, false);
+      } else {
+        showToast(`${p.name} preset applied: ${ok}/${outs.length} lists downloaded`, ok === outs.length);
+      }
+    } catch (e) {
+      showToast(String(e), false);
+    } finally {
+      setRefreshingAll(false);
+      await reload();
+    }
+  }
+
+  const noneEnabled = !loading && sources.every((s) => !s.enabled);
+
   return (
     <div className="space-y-4">
+      <LookupPanel />
+      <PresetPanel prominent={noneEnabled} busy={refreshingAll} onApply={applyPreset} />
       <div className="flex items-center justify-between">
         <div className="text-sm text-[var(--text-muted)]">
           {sources.filter((s) => s.enabled).length} enabled · {fmtNum(sources.reduce((a, s) => a + (s.enabled ? s.rule_count : 0), 0))} total rules
@@ -350,6 +433,12 @@ function SourcesTab() {
                 <th className="px-3 py-2">Format</th>
                 <th className="px-3 py-2">Action</th>
                 <th className="px-3 py-2 text-right">Rules</th>
+                <th className="px-3 py-2 text-right">
+                  <span className="inline-flex items-center gap-1">Unique <Help title="Unique entries" size="xs">
+                    Entries no other enabled list blocks. A list with few unique entries adds little on top of the others.
+                    Updated after each refresh.
+                  </Help></span>
+                </th>
                 <th className="px-3 py-2">Last update</th>
                 <th className="px-3 py-2 w-32"></th>
               </tr>
@@ -361,9 +450,20 @@ function SourcesTab() {
                     <input type="checkbox" checked={s.enabled} onChange={() => toggleEnabled(s)} />
                   </td>
                   <td className="px-3 py-2">
-                    <div className="text-white font-medium">{s.name} {s.built_in && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-blue-500/20 text-blue-300">built-in</span>}</div>
+                    <div className="text-white font-medium">
+                      {s.name}{" "}
+                      {s.built_in && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-blue-500/20 text-blue-300">built-in</span>}
+                      {s.has_auth_key && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-amber-500/20 text-amber-300" title={s.auth_header ? `Sent in ${s.auth_header}` : "Used in the URL"}>key set</span>}
+                      {s.stale && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-amber-500/20 text-amber-300" title={staleReason(s)}>stale</span>}
+                      {s.idle && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-slate-500/30 text-slate-300" title={idleReason(s)}>no hits 30d</span>}
+                    </div>
                     <div className="text-[10px] text-[var(--text-muted)] truncate max-w-md" title={s.url}>{s.url}</div>
-                    {s.last_error && <div className="text-[10px] text-red-400">⚠ {s.last_error}</div>}
+                    {s.last_error && (
+                      <div className="text-[10px] text-red-400">
+                        ⚠ {s.last_error}
+                        {s.enabled && !s.held_back && <span className="text-[var(--text-muted)]"> · retried automatically within the hour</span>}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-[var(--text-muted)]">{s.format}</td>
                   <td className="px-3 py-2">
@@ -379,6 +479,9 @@ function SourcesTab() {
                     </select>
                   </td>
                   <td className="px-3 py-2 text-right tabular-nums">{fmtNum(s.rule_count)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums text-[var(--text-muted)]" title={s.last_hit_at ? `Last block ${fmtTime(s.last_hit_at)}` : undefined}>
+                    {s.enabled && s.unique_count !== null ? fmtNum(s.unique_count) : "—"}
+                  </td>
                   <td className="px-3 py-2 text-xs text-[var(--text-muted)]">{fmtTime(s.last_updated)}</td>
                   <td className="px-3 py-2 text-right">
                     <button
@@ -389,6 +492,15 @@ function SourcesTab() {
                     >
                       {refreshingId === s.id ? "…" : "↻"}
                     </button>
+                    {!s.built_in && (
+                      <button
+                        onClick={() => setKeyFor(s)}
+                        className="ml-1 px-2 py-1 text-xs rounded bg-[var(--bg-card-secondary)] hover:bg-amber-600 hover:text-white"
+                        title="API key"
+                      >
+                        🔑
+                      </button>
+                    )}
                     {!s.built_in && (
                       <button
                         onClick={() => remove(s)}
@@ -407,6 +519,7 @@ function SourcesTab() {
       ))}
 
       {showAdd && <AddSourceModal onClose={() => setShowAdd(false)} onCreated={async () => { setShowAdd(false); await reload(); }} />}
+      {keyFor && <KeyModal source={keyFor} onClose={() => setKeyFor(null)} onSaved={async () => { setKeyFor(null); await reload(); }} />}
 
       {toast && (
         <div className={`fixed bottom-6 right-6 px-4 py-2 rounded shadow-lg text-sm ${toast.ok ? "bg-emerald-600" : "bg-red-600"} text-white`}>
@@ -426,15 +539,19 @@ function AddSourceModal({ onClose, onCreated }: { onClose: () => void; onCreated
   const [format, setFormat] = useState<BlocklistSource["format"]>("hosts");
   const [action, setAction] = useState<BlocklistSource["action"]>("nxdomain");
   const [redirectIp, setRedirectIp] = useState("0.0.0.0");
+  const [authKey, setAuthKey] = useState("");
+  const [authHeader, setAuthHeader] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  const authErrors = validateAuth(url, authKey, authHeader, false);
   const errors = {
     name: name.trim() ? null : "required",
     url: validateUrl(url),
     redirect_ip: action === "redirect" ? validateRedirectIp(redirectIp) : null,
+    ...authErrors,
   };
-  const valid = !errors.name && !errors.url && !errors.redirect_ip;
+  const valid = !errors.name && !errors.url && !errors.redirect_ip && !errors.key && !errors.header;
 
   async function submit() {
     if (!valid) return;
@@ -449,6 +566,8 @@ function AddSourceModal({ onClose, onCreated }: { onClose: () => void; onCreated
         enabled: true,
         action,
         redirect_ip: action === "redirect" ? redirectIp.trim() : null,
+        auth_key: authKey || null,
+        auth_header: authHeader.trim() || null,
       });
       onCreated();
     } catch (e) {
@@ -518,6 +637,16 @@ function AddSourceModal({ onClose, onCreated }: { onClose: () => void; onCreated
           </Field>
         )}
 
+        <Field label={<span>API key (optional) <AuthHelp /></span>} error={errors.key}>
+          <input type="password" autoComplete="off" value={authKey} onChange={(e) => setAuthKey(e.target.value)} className="form-input" placeholder="Only for lists that need one" />
+        </Field>
+
+        {authKey && (
+          <Field label="Send key in header (optional)" error={errors.header}>
+            <input value={authHeader} onChange={(e) => setAuthHeader(e.target.value)} className="form-input" placeholder="e.g. Auth-Key — leave empty if the key is in the URL" />
+          </Field>
+        )}
+
         {err && <div className="text-sm text-red-400">⚠ {err}</div>}
 
         <div className="flex justify-end gap-2 pt-2">
@@ -529,6 +658,70 @@ function AddSourceModal({ onClose, onCreated }: { onClose: () => void; onCreated
           >
             {busy ? "Saving…" : "Save"}
           </button>
+        </div>
+    </ModalOverlay>
+  );
+}
+
+/* ---------- API key modal ---------- */
+
+function KeyModal({ source, onClose, onSaved }: { source: BlocklistSource; onClose: () => void; onSaved: () => void }) {
+  const [authKey, setAuthKey] = useState("");
+  const [authHeader, setAuthHeader] = useState(source.auth_header ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const errors = validateAuth(source.url, authKey, authHeader, source.has_auth_key);
+  const needsKey = source.url.includes(AUTH_PLACEHOLDER);
+
+  async function save(body: Record<string, string>) {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.put(`/api/v1/dns/blocklists/${source.id}`, body);
+      onSaved();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ModalOverlay onClose={onClose} ariaLabel={`API key for ${source.name}`}
+      className="fixed inset-0 bg-black/60 z-40 flex items-center justify-center p-4"
+      panelClassName="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-5 w-full max-w-md space-y-3">
+        <h2 className="text-lg font-semibold text-white flex items-center gap-2">
+          API key: {source.name} <AuthHelp />
+        </h2>
+        <p className="text-xs text-[var(--text-muted)]">
+          {source.has_auth_key ? "A key is stored. Enter a new one to replace it." : "No key is stored."}
+        </p>
+        <Field label="API key" error={errors.key}>
+          <input type="password" autoComplete="off" value={authKey} onChange={(e) => setAuthKey(e.target.value)} className="form-input" placeholder={source.has_auth_key ? "••••••••" : ""} />
+        </Field>
+        <Field label="Send key in header (optional)" error={errors.header}>
+          <input value={authHeader} onChange={(e) => setAuthHeader(e.target.value)} className="form-input" placeholder="e.g. Auth-Key — leave empty if the key is in the URL" />
+        </Field>
+        {err && <div className="text-sm text-red-400">⚠ {err}</div>}
+        <div className="flex justify-between gap-2 pt-2">
+          <div>
+            {source.has_auth_key && !needsKey && (
+              <button onClick={() => save({ auth_key: "", auth_header: "" })} disabled={busy}
+                className="px-3 py-1.5 text-sm rounded bg-[var(--bg-card-secondary)] hover:bg-red-600 hover:text-white disabled:opacity-50">
+                Remove key
+              </button>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="px-3 py-1.5 text-sm rounded bg-[var(--bg-card-secondary)] hover:bg-[var(--bg-hover)]">Cancel</button>
+            <button
+              onClick={() => save({ ...(authKey ? { auth_key: authKey } : {}), auth_header: authHeader.trim() })}
+              disabled={busy || !!errors.key || !!errors.header || (!authKey && authHeader.trim() === (source.auth_header ?? ""))}
+              className="px-3 py-1.5 text-sm rounded bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+            >
+              {busy ? "Saving…" : "Save"}
+            </button>
+          </div>
         </div>
     </ModalOverlay>
   );

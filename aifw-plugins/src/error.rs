@@ -71,3 +71,12 @@ impl From<PluginError> for aifw_common::AifwError {
         }
     }
 }
+
+impl From<aifw_core::outbound_http::HttpError> for PluginError {
+    fn from(e: aifw_core::outbound_http::HttpError) -> Self {
+        match e {
+            aifw_core::outbound_http::HttpError::Refused(m) => PluginError::Validation(m),
+            other => PluginError::Plugin(other.to_string()),
+        }
+    }
+}

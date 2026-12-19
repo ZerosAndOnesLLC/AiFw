@@ -9,7 +9,7 @@ use sha2::Sha256;
 
 use super::message::{Level, Notification};
 use crate::error::{PluginError, Result};
-use crate::http;
+use crate::http::{self, HttpError};
 
 const ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -256,7 +256,7 @@ pub async fn send(
                     .min(MAX_RETRY_AFTER);
                 tokio::time::sleep(wait).await;
             }
-            Err(PluginError::Validation(_)) => {
+            Err(HttpError::Refused(_)) => {
                 return Err(PluginError::Validation(format!(
                     "{} destination refused (not a public https URL; enable \
                      \"Allow LAN / http destinations\" for a self-hosted service)",

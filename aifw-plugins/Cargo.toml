@@ -21,7 +21,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+time = { workspace = true, features = ["serde", "formatting", "parsing"] }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+aifw-core = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

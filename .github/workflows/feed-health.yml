@@ -1,0 +1,67 @@
+name: Feed health
+
+# Weekly check that every DNS blocklist and IP threat feed in the feed
+# catalog still downloads, parses to real entries, and isn't stale (#780).
+# On failure it opens (or comments on) one "feed-health" issue.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: feed-health
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check feeds
+        id: check
+        run: |
+          set -o pipefail
+          status=0
+          cargo test -p aifw-core --lib live_catalog -- --ignored --nocapture 2>&1 | tee dns.log || status=1
+          cargo test -p aifw-plugins live_catalog -- --ignored --nocapture 2>&1 | tee ip.log || status=1
+          exit $status
+
+      - name: Report failure
+        if: failure() && steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "The weekly feed check failed: $RUN_URL"
+            echo
+            echo '```'
+            grep -hE 'feed problems|^[A-Za-z].*: |STALE|domains|parsed' dns.log ip.log | tail -60
+            echo '```'
+            echo
+            echo "Fix or retire the feed in docs/catalog/v1/catalog.json (raise serial); see aifw-catalog/README.md."
+          } > body.md
+          gh label create feed-health --color d93f0b --description "Weekly feed check" 2>/dev/null || true
+          existing=$(gh issue list --label feed-health --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file body.md
+          else
+            gh issue create --title "Feed health check failing" --label feed-health --body-file body.md
+          fi

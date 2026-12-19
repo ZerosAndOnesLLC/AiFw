@@ -9,6 +9,7 @@ repository.workspace = true
 aifw-common = { workspace = true }
 aifw-client = { workspace = true }
 aifw-pf = { workspace = true }
+aifw-catalog = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "net", "io-util", "fs", "process", "macros"] }
 sqlx = { workspace = true }
 serde = { workspace = true }
@@ -45,6 +46,11 @@ aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", 
 quick-xml = { version = "0.42", features = ["serialize"] }
 url = "2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[features]
+# Exposes `outbound_http::testing` (a scripted local HTTP server) to other
+# crates' tests.
+test-util = []
 
 [dev-dependencies]
 anyhow = { workspace = true }

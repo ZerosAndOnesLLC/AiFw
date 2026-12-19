@@ -30,6 +30,8 @@ pub mod dns_blocklists;
 /// [`RuleEngine`] — filter rule CRUD and application to the `aifw` pf anchor
 pub mod engine;
 pub mod error;
+pub mod feed_catalog;
+pub mod feed_health;
 /// [`GeoIpEngine`] — country-based blocking via GeoLite2 data and pf tables
 pub mod geoip;
 /// [`ClusterEngine`] and CARP role helpers for high-availability clustering
@@ -46,6 +48,7 @@ pub mod multiwan;
 /// [`NatEngine`] — SNAT/DNAT/masquerade rule CRUD and application to pf
 pub mod nat;
 pub mod os_upgrade_state;
+pub mod outbound_http;
 /// SSRF guard for operator-configurable outbound HTTP. Relocated to
 /// `aifw-common` so downloaders in sibling crates (aifw-ids) can share it;
 /// re-exported here so existing `crate::net_safety::…` call sites keep working.

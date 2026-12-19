@@ -1,4 +1,6 @@
-//! The curated feed catalog.
+//! The feed catalog: the threat feeds of the AiFw feed catalog in use
+//! ([`aifw_core::feed_catalog::current`]) — built into the binary, and
+//! replaced when the daemon applies a newer signed catalog.
 
 /// How a feed's body is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,89 +12,84 @@ pub enum Format {
     DShield,
 }
 
+impl Format {
+    fn from_catalog(s: &str) -> Option<Self> {
+        match s {
+            "lines" => Some(Self::Lines),
+            "dshield" => Some(Self::DShield),
+            _ => None,
+        }
+    }
+}
+
 /// A blocklist the plugin knows how to fetch.
 #[derive(Debug, Clone)]
 pub struct Feed {
     /// Stable id stored in settings
-    pub id: &'static str,
+    pub id: String,
     /// Display name
-    pub name: &'static str,
+    pub name: String,
     /// Download URL (https)
-    pub url: &'static str,
+    pub url: String,
     /// Body format
     pub format: Format,
     /// One-line description for the settings form
-    pub description: &'static str,
+    pub description: String,
     /// Enabled on a fresh install
     pub default_on: bool,
 }
 
-/// Every built-in feed. Ids are stored in operator settings — never rename
-/// one; retire it instead.
-pub const CATALOG: &[Feed] = &[
-    Feed {
-        id: "spamhaus-drop",
-        name: "Spamhaus DROP (IPv4)",
-        url: "https://www.spamhaus.org/drop/drop_v4.json",
-        format: Format::Lines,
-        description: "Netblocks hijacked or leased by professional spam and cybercrime \
-                      operations. Very low false-positive rate. Includes the former EDROP list.",
-        default_on: true,
-    },
-    Feed {
-        id: "spamhaus-drop-v6",
-        name: "Spamhaus DROP (IPv6)",
-        url: "https://www.spamhaus.org/drop/drop_v6.json",
-        format: Format::Lines,
-        description: "The IPv6 edition of Spamhaus DROP.",
-        default_on: true,
-    },
-    Feed {
-        id: "feodo",
-        name: "abuse.ch Feodo Tracker",
-        url: "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
-        format: Format::Lines,
-        description: "Active botnet command-and-control servers (Dridex, Emotet, QakBot…).",
-        default_on: true,
-    },
-    Feed {
-        id: "dshield",
-        name: "DShield top attackers",
-        url: "https://feeds.dshield.org/block.txt",
-        format: Format::DShield,
-        description: "The 20 /24 networks reporting the most attacks to the SANS Internet \
-                      Storm Center over the last three days.",
-        default_on: true,
-    },
-    Feed {
-        id: "firehol-level1",
-        name: "FireHOL Level 1",
-        url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
-        format: Format::Lines,
-        description: "A maximum-protection aggregate (DROP, Feodo, DShield, bogons…) with \
-                      minimal false positives. Overlaps the lists above.",
-        default_on: false,
-    },
-    Feed {
-        id: "et-compromised",
-        name: "Emerging Threats compromised hosts",
-        url: "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
-        format: Format::Lines,
-        description: "Hosts known to be compromised and actively attacking.",
-        default_on: false,
-    },
-    Feed {
-        id: "cins-army",
-        name: "CINS Army",
-        url: "https://cinsscore.com/list/ci-badguys.txt",
-        format: Format::Lines,
-        description: "Up to 15,000 addresses with a poor Collective Intelligence score. \
-                      More aggressive; occasional false positives.",
-        default_on: false,
-    },
-];
+/// Every feed in the catalog with whether it is retired. Ids are stored
+/// in operator settings: the catalog never renames one, it retires it, and
+/// a retired id must stay a valid setting value so a stored selection that
+/// includes it isn't rejected (which would reset it to the defaults).
+pub fn with_retired() -> Vec<(Feed, bool)> {
+    aifw_core::feed_catalog::current()
+        .threat_feeds
+        .iter()
+        .filter_map(|f| {
+            Some((
+                Feed {
+                    id: f.id.clone(),
+                    name: f.name.clone(),
+                    url: f.url.clone(),
+                    format: Format::from_catalog(&f.format)?,
+                    description: f.description.clone(),
+                    default_on: f.default_on && !f.retired,
+                },
+                f.retired,
+            ))
+        })
+        .collect()
+}
+
+/// Every feed currently offered and downloaded (retired feeds left out).
+pub fn catalog() -> Vec<Feed> {
+    with_retired()
+        .into_iter()
+        .filter(|(_, retired)| !retired)
+        .map(|(f, _)| f)
+        .collect()
+}
 
 /// Look a catalog feed up by id.
-pub fn find(id: &str) -> Option<&'static Feed> {
-    CATALOG.iter().find(|f| f.id == id)
+pub fn find(id: &str) -> Option<Feed> {
+    catalog().into_iter().find(|f| f.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_catalog_offers_the_known_feeds() {
+        let ids: Vec<String> = catalog().into_iter().map(|f| f.id).collect();
+        for id in ["spamhaus-drop", "spamhaus-drop-v6", "dshield", "feodo"] {
+            assert!(ids.iter().any(|i| i == id), "{id} missing");
+        }
+        let feodo = find("feodo").unwrap();
+        assert!(!feodo.default_on);
+        assert_eq!(find("dshield").unwrap().format, Format::DShield);
+        assert!(find("nope").is_none());
+    }
 }

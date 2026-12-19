@@ -1,0 +1,172 @@
+{
+  "format": "aifw-feed-catalog",
+  "version": 1,
+  "serial": 2026121903,
+  "dns_blocklists": [
+    {
+      "name": "StevenBlack Hosts",
+      "category": "ads",
+      "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+      "format": "hosts"
+    },
+    {
+      "name": "OISD Big",
+      "category": "ads",
+      "url": "https://big.oisd.nl/domainswild",
+      "format": "domains"
+    },
+    {
+      "name": "OISD NSFW",
+      "category": "adult",
+      "url": "https://nsfw.oisd.nl/domainswild",
+      "format": "domains"
+    },
+    {
+      "name": "AdGuard DNS",
+      "category": "ads",
+      "url": "https://v.firebog.net/hosts/AdguardDNS.txt",
+      "format": "domains"
+    },
+    {
+      "name": "EasyList",
+      "category": "ads",
+      "url": "https://v.firebog.net/hosts/Easylist.txt",
+      "format": "domains"
+    },
+    {
+      "name": "EasyPrivacy",
+      "category": "tracking",
+      "url": "https://v.firebog.net/hosts/Easyprivacy.txt",
+      "format": "domains"
+    },
+    {
+      "name": "URLhaus",
+      "category": "malware",
+      "url": "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
+      "format": "hosts"
+    },
+    {
+      "name": "Prigent Malware",
+      "category": "malware",
+      "url": "https://v.firebog.net/hosts/Prigent-Malware.txt",
+      "format": "domains"
+    },
+    {
+      "name": "Phishing Army",
+      "category": "phishing",
+      "url": "https://phishing.army/download/phishing_army_blocklist_extended.txt",
+      "format": "domains"
+    },
+    {
+      "name": "NoCoin Mining",
+      "category": "crypto",
+      "url": "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/hosts.txt",
+      "format": "hosts"
+    },
+    {
+      "name": "Smart-TV Tracking",
+      "category": "tracking",
+      "url": "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/master/SmartTV.txt",
+      "format": "domains"
+    },
+    {
+      "name": "Facebook (social)",
+      "category": "social",
+      "url": "https://raw.githubusercontent.com/jmdugan/blocklists/master/corporations/facebook/all",
+      "format": "hosts"
+    },
+    {
+      "name": "NetAPI Compromised Domains",
+      "category": "malware",
+      "url": "https://netapi.com/api2/netapi-compromised-domains-hosts.txt",
+      "format": "hosts"
+    },
+    {
+      "name": "Disconnect Tracking",
+      "category": "tracking",
+      "url": "https://v.firebog.net/hosts/Disconnect-Tracking.txt",
+      "format": "domains",
+      "retired": true
+    },
+    {
+      "name": "DigitalSide Threat",
+      "category": "malware",
+      "url": "https://osint.digitalside.it/Threat-Intel/lists/latestdomains.txt",
+      "format": "domains",
+      "retired": true
+    },
+    {
+      "name": "CoinBlocker",
+      "category": "crypto",
+      "url": "https://zerodot1.gitlab.io/CoinBlockerLists/hosts",
+      "format": "hosts",
+      "retired": true
+    }
+  ],
+  "threat_feeds": [
+    {
+      "id": "spamhaus-drop",
+      "name": "Spamhaus DROP (IPv4)",
+      "url": "https://www.spamhaus.org/drop/drop_v4.json",
+      "format": "lines",
+      "description": "Netblocks hijacked or leased by professional spam and cybercrime operations. Very low false-positive rate. Includes the former EDROP list.",
+      "default_on": true
+    },
+    {
+      "id": "spamhaus-drop-v6",
+      "name": "Spamhaus DROP (IPv6)",
+      "url": "https://www.spamhaus.org/drop/drop_v6.json",
+      "format": "lines",
+      "description": "The IPv6 edition of Spamhaus DROP.",
+      "default_on": true
+    },
+    {
+      "id": "feodo",
+      "name": "abuse.ch Feodo Tracker",
+      "url": "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
+      "format": "lines",
+      "description": "Botnet command-and-control servers (Dridex, Emotet, QakBot…). Nearly empty since March 2026, so off by default (#780).",
+      "default_on": false
+    },
+    {
+      "id": "dshield",
+      "name": "DShield top attackers",
+      "url": "https://feeds.dshield.org/block.txt",
+      "format": "dshield",
+      "description": "The 20 /24 networks reporting the most attacks to the SANS Internet Storm Center over the last three days.",
+      "default_on": true
+    },
+    {
+      "id": "firehol-level1",
+      "name": "FireHOL Level 1",
+      "url": "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
+      "format": "lines",
+      "description": "A maximum-protection aggregate (DROP, Feodo, DShield, bogons…) with minimal false positives. Overlaps the lists above.",
+      "default_on": false
+    },
+    {
+      "id": "et-compromised",
+      "name": "Emerging Threats compromised hosts",
+      "url": "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+      "format": "lines",
+      "description": "Hosts known to be compromised and actively attacking.",
+      "default_on": false
+    },
+    {
+      "id": "cins-army",
+      "name": "CINS Army",
+      "url": "https://cinsscore.com/list/ci-badguys.txt",
+      "format": "lines",
+      "description": "Up to 15,000 addresses with a poor Collective Intelligence score. More aggressive; occasional false positives.",
+      "default_on": false
+    },
+    {
+      "id": "netapi-compromised",
+      "name": "NetAPI compromised hosts",
+      "url": "https://netapi.com/api2/netapi-compromised-ips.txt",
+      "format": "lines",
+      "description": "Addresses that attacked NetAPI's honeypot sensors in the last 48 hours, updated hourly. A single vendor's own data, so off by default.",
+      "default_on": false
+    }
+  ]
+}

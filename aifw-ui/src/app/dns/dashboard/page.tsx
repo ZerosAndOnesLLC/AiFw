@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Help, { HelpBanner } from "../Help";
-import { getWsTicket } from "@/lib/api";
+import { api, getWsTicket } from "@/lib/api";
 
 /* ---------- Types ---------- */
 
@@ -50,6 +50,15 @@ interface TickPoint {
 }
 
 const HISTORY = 120; // seconds
+
+interface SourceHealth {
+  id: number;
+  name: string;
+  enabled: boolean;
+  last_error: string | null;
+  stale: boolean;
+  idle: boolean;
+}
 
 /* ---------- Helpers ---------- */
 
@@ -269,6 +278,8 @@ export default function DashboardPage() {
         </p>
       </HelpBanner>
 
+      <ListHealth />
+
       {/* Tiles */}
       <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
         <Tile label="QPS (1m avg)" value={qpsAvg1m.toFixed(1)} />
@@ -334,6 +345,7 @@ export default function DashboardPage() {
                 <tr key={qname} className="border-t border-[var(--border)]">
                   <td className="py-1 font-mono text-white truncate max-w-xs">{qname}</td>
                   <td className="py-1 text-right tabular-nums text-[var(--text-muted)]">{hits}</td>
+                  <td className="py-1 pl-2 text-right w-16"><AllowButton domain={qname} /></td>
                 </tr>
               ))}
             </tbody>
@@ -457,5 +469,87 @@ function QpsChart({ history }: { history: TickPoint[] }) {
       <path d={totalLine} fill="none" stroke="rgba(255,255,255,0.6)" strokeWidth={1} />
       <text x={PAD + 2} y={12} fontSize={10} fill="#9ca3af">peak {max.toFixed(1)} qps</text>
     </svg>
+  );
+}
+
+/* ---------- List health ---------- */
+
+/** Failing and out-of-date blocklists. Renders nothing when all is well. */
+function ListHealth() {
+  const [sources, setSources] = useState<SourceHealth[] | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.get<SourceHealth[]>("/api/v1/dns/blocklists")
+      .then((data) => { if (live) setSources(data); })
+      .catch(() => { /* the blocklists page reports load errors */ });
+    return () => { live = false; };
+  }, []);
+
+  if (!sources) return null;
+  const enabled = sources.filter((s) => s.enabled);
+  const failing = enabled.filter((s) => s.last_error);
+  const stale = enabled.filter((s) => s.stale && !s.last_error);
+  const idle = enabled.filter((s) => s.idle);
+  if (!failing.length && !stale.length && !idle.length) return null;
+
+  return (
+    <section className={`rounded-lg border p-3 text-sm ${failing.length ? "border-red-500/40 bg-red-500/10" : "border-amber-500/40 bg-amber-500/10"}`}>
+      <div className="flex items-center justify-between mb-1">
+        <h2 className="font-semibold text-white flex items-center gap-2">
+          Blocklist health
+          <Help title="Blocklist health" size="xs">
+            <p><b>Failing</b>: the last download didn&apos;t work. The previous version is still in use and AiFw retries within the hour.</p>
+            <p><b>Out of date</b>: the list hasn&apos;t changed, or says it hasn&apos;t been updated, in 30 days.</p>
+            <p><b>No hits</b>: enabled for 30 days without blocking anything.</p>
+          </Help>
+        </h2>
+        <a className="text-xs text-blue-400 hover:underline" href="/dns/blocklists/">Manage blocklists →</a>
+      </div>
+      <ul className="space-y-0.5">
+        {failing.map((s) => (
+          <li key={`f${s.id}`} className="text-red-200"><b>{s.name}</b> is failing: <span className="text-red-300/80">{s.last_error}</span></li>
+        ))}
+        {stale.map((s) => (
+          <li key={`s${s.id}`} className="text-amber-200"><b>{s.name}</b> is out of date.</li>
+        ))}
+        {idle.length > 0 && (
+          <li className="text-[var(--text-muted)]">
+            No hits in 30 days: {idle.map((s) => s.name).join(", ")}.
+          </li>
+        )}
+      </ul>
+    </section>
+  );
+}
+
+/* ---------- Allow (whitelist) button ---------- */
+
+/** Whitelist a blocked domain in one click. */
+function AllowButton({ domain }: { domain: string }) {
+  const name = domain.replace(/\.$/, "").toLowerCase();
+  const [state, setState] = useState<"idle" | "busy" | "done" | "error">("idle");
+
+  async function allow() {
+    if (!confirm(`Allow ${name}? It is added to the whitelist and passes every blocklist.`)) return;
+    setState("busy");
+    try {
+      await api.post("/api/v1/dns/whitelist", { pattern: name, note: "Allowed from the DNS dashboard" });
+      setState("done");
+    } catch {
+      setState("error");
+    }
+  }
+
+  if (state === "done") return <span className="text-emerald-400">allowed</span>;
+  return (
+    <button
+      onClick={allow}
+      disabled={state === "busy"}
+      title={state === "error" ? "Could not whitelist it. Is it already on the whitelist?" : `Whitelist ${name}`}
+      className={`px-1.5 py-0.5 rounded hover:bg-emerald-600 hover:text-white disabled:opacity-50 ${state === "error" ? "text-red-400" : "text-[var(--text-muted)]"}`}
+    >
+      {state === "busy" ? "…" : "Allow"}
+    </button>
   );
 }
