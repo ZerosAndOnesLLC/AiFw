@@ -103,6 +103,9 @@ curl -X POST https://aifw.local/api/v1/dns/resolver/apply \
 | `POST` | `/api/v1/dns/blocklists/refresh-all` | Refresh every source |
 | `GET` `PUT` | `/api/v1/dns/blocklists/schedule` | Refresh cadence |
 | `PUT` | `/api/v1/dns/blocklists/enabled` | Toggle blocklists on/off |
+| `GET` | `/api/v1/dns/blocklists/lookup?domain=` | Why a domain is or isn't blocked |
+| `GET` | `/api/v1/dns/blocklists/presets` | List the Basic / Balanced / Strict presets |
+| `POST` | `/api/v1/dns/blocklists/preset` | Enable a preset's built-in lists |
 | `GET` `POST` `DELETE` | `/api/v1/dns/whitelist` | Whitelist patterns that override the blocklist |
 | `GET` `POST` `DELETE` | `/api/v1/dns/customblocks` | Custom block patterns |
 | `GET` | `/api/v1/dns/stats` | Snapshot of query/block counters |
@@ -113,6 +116,14 @@ curl -X POST https://aifw.local/api/v1/dns/resolver/apply \
 A source has a name and a URL pointing at any standard hosts-file or domain-list format. Pull cadence is set via `PUT /api/v1/dns/blocklists/schedule`. The default block action is `nxdomain` (the resolver returns `NXDOMAIN`); switching to `redirect` requires a `blocklist_redirect_ip`. Whitelist patterns override blocklists, so adding `youtube.com` to the whitelist will pass even if a list contains it.
 
 Downloads must use a public `https://` URL. AiFw sends the list's last `ETag`, so a list that hasn't changed isn't downloaded again. A download that fails leaves the list's current version in place. A failed download shows the HTTP status and the server's plain-text explanation on the source. A download is also refused when it is a web page instead of a list, or when it contains no domains. A scheduled refresh also holds back a list that shrank by more than half; refresh it by hand to accept it. A failed source is retried after an hour instead of at the next scheduled run.
+
+### Presets
+
+Instead of picking lists one by one, apply a preset: **Basic** (StevenBlack, URLhaus, Phishing Army), **Balanced** (OISD Big, URLhaus, Prigent Malware, Phishing Army, EasyPrivacy) or **Strict** (Balanced plus StevenBlack, AdGuard DNS, EasyList, Smart-TV and NoCoin). A preset turns its built-in lists on and every other built-in list off; lists you added are left alone. Adult and social lists are never part of a preset. From the CLI: `aifw dns blocklists preset balanced`.
+
+### Why is this blocked?
+
+`GET /api/v1/dns/blocklists/lookup?domain=ads.example.com` (or **Look up a domain** in the UI, or `aifw dns blocklists lookup ads.example.com`) names every enabled list containing the domain, and any custom-block or whitelist pattern that matches. Whitelisted names pass.
 
 ### List health
 

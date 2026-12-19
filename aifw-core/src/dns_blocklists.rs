@@ -1732,6 +1732,210 @@ pub async fn update_unique_counts(pool: &SqlitePool) {
     }
 }
 
+// ============================================================================
+// Lookup + presets
+// ============================================================================
+
+/// Whether an RPZ owner name matches `domain`: exact, or `*.parent`
+/// matching any name strictly below `parent` (RPZ semantics)
+fn pattern_matches(pattern: &str, domain: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    match p.strip_prefix("*.") {
+        Some(parent) => domain
+            .strip_suffix(parent)
+            .is_some_and(|head| head.ends_with('.') && head.len() > 1),
+        None => p == domain,
+    }
+}
+
+/// One list that blocks a looked-up domain
+#[derive(Debug, Clone, Serialize)]
+pub struct LookupHit {
+    /// Source id
+    pub id: i64,
+    /// Source name
+    pub name: String,
+    /// Source category
+    pub category: String,
+}
+
+/// Why a domain is (or isn't) blocked
+#[derive(Debug, Clone, Serialize)]
+pub struct LookupResult {
+    /// The normalized domain that was looked up
+    pub domain: String,
+    /// Enabled lists that contain the domain
+    pub lists: Vec<LookupHit>,
+    /// Custom-block pattern that matches, if any
+    pub custom_block: Option<String>,
+    /// Whitelist pattern that matches, if any. Whitelisted names pass
+    pub whitelisted: Option<String>,
+    /// Net result: listed (by a list or custom block) and not whitelisted
+    pub blocked: bool,
+}
+
+/// Whether `domain` is in a zone file. AiFw-built zones are sorted, so the
+/// scan stops once it passes the name; raw `rpz` zones are read in full and
+/// may hold `*.` wildcards
+fn zone_contains(path: &std::path::Path, domain: &str, sorted: bool) -> std::io::Result<bool> {
+    for name in zone_domains(path)? {
+        if sorted {
+            match name.as_str().cmp(domain) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Greater => return Ok(false),
+            }
+        } else if pattern_matches(&name, domain) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Explain whether `domain` would be blocked: which enabled lists contain
+/// it, and whether a custom block or whitelist pattern applies
+pub async fn lookup_domain(pool: &SqlitePool, domain: &str) -> Result<LookupResult, String> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    validate_pattern(&domain)?;
+    if domain.starts_with("*.") {
+        return Err("look up a full name, not a wildcard".into());
+    }
+    let whitelisted = load_whitelist(pool)
+        .await
+        .into_iter()
+        .find(|p| pattern_matches(p, &domain));
+    let custom_block = load_custom_blocks(pool)
+        .await
+        .into_iter()
+        .find(|p| pattern_matches(p, &domain));
+
+    let sources: Vec<BlocklistSource> = load_all_sources(pool)
+        .await
+        .into_iter()
+        .filter(|s| s.enabled && rpz_path_for(s.id).exists())
+        .collect();
+    let needle = domain.clone();
+    let lists = tokio::task::spawn_blocking(move || {
+        sources
+            .into_iter()
+            .filter(|s| {
+                zone_contains(&rpz_path_for(s.id), &needle, s.format != "rpz").unwrap_or(false)
+            })
+            .map(|s| LookupHit {
+                id: s.id,
+                name: s.name,
+                category: s.category,
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("lookup failed: {e}"))?;
+
+    let blocked = whitelisted.is_none() && (!lists.is_empty() || custom_block.is_some());
+    Ok(LookupResult {
+        domain,
+        lists,
+        custom_block,
+        whitelisted,
+        blocked,
+    })
+}
+
+/// A named set of built-in lists to enable in one step
+#[derive(Debug, Clone, Serialize)]
+pub struct Preset {
+    /// Stable id (`basic`, `balanced`, `strict`)
+    pub id: &'static str,
+    /// Display name
+    pub name: &'static str,
+    /// One-line description
+    pub description: &'static str,
+    /// Built-in source names the preset enables
+    pub sources: &'static [&'static str],
+}
+
+/// Curated presets. Adult and social lists are personal choices, so no
+/// preset turns them on
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "basic",
+        name: "Basic",
+        description: "Malware, phishing and the most common ads. Very few false positives.",
+        sources: &["StevenBlack Hosts", "URLhaus", "Phishing Army"],
+    },
+    Preset {
+        id: "balanced",
+        name: "Balanced",
+        description: "Broad ad, tracker, malware and phishing coverage. Recommended.",
+        sources: &[
+            "OISD Big",
+            "URLhaus",
+            "Prigent Malware",
+            "Phishing Army",
+            "EasyPrivacy",
+        ],
+    },
+    Preset {
+        id: "strict",
+        name: "Strict",
+        description: "Everything in Balanced plus more ad, smart-TV and crypto-mining lists. \
+                      Expect to whitelist the odd site.",
+        sources: &[
+            "OISD Big",
+            "URLhaus",
+            "Prigent Malware",
+            "Phishing Army",
+            "EasyPrivacy",
+            "StevenBlack Hosts",
+            "AdGuard DNS",
+            "EasyList",
+            "Smart-TV Tracking",
+            "NoCoin Mining",
+        ],
+    },
+];
+
+/// Enable exactly the built-in lists in preset `id` (other built-ins are
+/// disabled, their zone files removed; lists the operator added are left
+/// alone). Returns the names enabled. Does not download anything: callers
+/// refresh afterwards
+pub async fn apply_preset(pool: &SqlitePool, id: &str) -> Result<Vec<String>, String> {
+    let preset = PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("unknown preset '{id}'"))?;
+    let mut enabled = Vec::new();
+    for src in load_all_sources(pool)
+        .await
+        .into_iter()
+        .filter(|s| s.built_in)
+    {
+        let on = preset.sources.contains(&src.name.as_str());
+        if on == src.enabled {
+            if on {
+                enabled.push(src.name);
+            }
+            continue;
+        }
+        let req = UpdateBlocklistSource {
+            name: None,
+            category: None,
+            url: None,
+            format: None,
+            enabled: Some(on),
+            action: None,
+            redirect_ip: None,
+            auth_key: None,
+            auth_header: None,
+        };
+        update_source(pool, src.id, req).await?;
+        if on {
+            enabled.push(src.name);
+        }
+    }
+    Ok(enabled)
+}
+
 /// Source id behind an rDNS zone name (`rpz.blocklist-7` or `…-7.`)
 fn zone_source_id(zone: &str) -> Option<i64> {
     zone.trim_end_matches('.')
@@ -2198,6 +2402,127 @@ mod tests {
             .await
             .unwrap();
         assert!(!load_source(&pool, src.id).await.unwrap().stale);
+    }
+
+    #[test]
+    fn patterns_follow_rpz_wildcard_rules() {
+        assert!(pattern_matches("ads.example.com", "ads.example.com"));
+        assert!(pattern_matches("ADS.example.com.", "ads.example.com"));
+        assert!(!pattern_matches("example.com", "ads.example.com"));
+        assert!(pattern_matches("*.example.com", "ads.example.com"));
+        assert!(pattern_matches("*.example.com", "a.b.example.com"));
+        assert!(!pattern_matches("*.example.com", "example.com"));
+        assert!(!pattern_matches("*.example.com", "badexample.com"));
+    }
+
+    #[test]
+    fn presets_only_name_built_in_lists() {
+        let builtins = [
+            "StevenBlack Hosts",
+            "OISD Big",
+            "OISD NSFW",
+            "AdGuard DNS",
+            "EasyList",
+            "EasyPrivacy",
+            "URLhaus",
+            "Prigent Malware",
+            "Phishing Army",
+            "NoCoin Mining",
+            "Smart-TV Tracking",
+            "Facebook (social)",
+        ];
+        for p in PRESETS {
+            for name in p.sources {
+                assert!(builtins.contains(name), "{}: {name}", p.id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn presets_switch_built_ins_and_leave_custom_lists_alone() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        // Every name a preset uses must exist as a seeded built-in.
+        let seeded: Vec<String> = load_all_sources(&pool)
+            .await
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for p in PRESETS {
+            for name in p.sources {
+                assert!(
+                    seeded.iter().any(|s| s == name),
+                    "{}: {name} not seeded",
+                    p.id
+                );
+            }
+        }
+        let mut custom = new_source("https://a.example.com/l", None, None);
+        custom.enabled = true;
+        let custom = create_source(&pool, custom).await.unwrap();
+
+        let on = apply_preset(&pool, "strict").await.unwrap();
+        assert_eq!(on.len(), 10);
+        let on = apply_preset(&pool, "basic").await.unwrap();
+        assert_eq!(on.len(), 3);
+        let all = load_all_sources(&pool).await;
+        let enabled: Vec<&str> = all
+            .iter()
+            .filter(|s| s.enabled && s.built_in)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(enabled.len(), 3, "{enabled:?}");
+        assert!(all.iter().find(|s| s.id == custom.id).unwrap().enabled);
+        assert!(apply_preset(&pool, "nope").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lookup_reports_whitelist_and_custom_blocks() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        for (table, p) in [
+            ("dns_blocklist_custom", "*.tracker.test"),
+            ("dns_whitelist", "ok.tracker.test"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {table} (pattern) VALUES (?)"
+            )))
+            .bind(p)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let r = lookup_domain(&pool, "Ads.Tracker.test.").await.unwrap();
+        assert_eq!(r.domain, "ads.tracker.test");
+        assert_eq!(r.custom_block.as_deref(), Some("*.tracker.test"));
+        assert!(r.blocked && r.lists.is_empty());
+        let r = lookup_domain(&pool, "ok.tracker.test").await.unwrap();
+        assert!(!r.blocked && r.whitelisted.is_some());
+        assert!(!lookup_domain(&pool, "clean.test").await.unwrap().blocked);
+        assert!(lookup_domain(&pool, "*.tracker.test").await.is_err());
+        assert!(lookup_domain(&pool, "not a domain").await.is_err());
+    }
+
+    #[test]
+    fn sorted_zone_scan_stops_early_and_raw_zones_match_wildcards() {
+        let dir = std::env::temp_dir().join(format!("aifw-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let built = dir.join("b.rpz");
+        let domains: HashSet<String> = ["a.test", "m.test", "z.test"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        std::fs::write(&built, build_rpz(&domains, "nxdomain", None, "z")).unwrap();
+        assert!(zone_contains(&built, "m.test", true).unwrap());
+        assert!(!zone_contains(&built, "n.test", true).unwrap());
+        let raw = dir.join("r.rpz");
+        std::fs::write(
+            &raw,
+            "$TTL 300\n@ IN SOA a. b. 1 1 1 1 1\n*.bad.test CNAME .\n",
+        )
+        .unwrap();
+        assert!(zone_contains(&raw, "x.bad.test", false).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

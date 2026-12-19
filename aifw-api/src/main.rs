@@ -562,6 +562,11 @@ pub fn build_router(
             get(dns_resolver::resolver_logs),
         )
         .route("/api/v1/dns/blocklists", get(dns_blocklists::list_sources))
+        .route("/api/v1/dns/blocklists/lookup", get(dns_blocklists::lookup))
+        .route(
+            "/api/v1/dns/blocklists/presets",
+            get(dns_blocklists::list_presets),
+        )
         .route(
             "/api/v1/dns/blocklists/{id}",
             get(dns_blocklists::get_source),

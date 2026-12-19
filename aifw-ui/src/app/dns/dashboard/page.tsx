@@ -345,6 +345,7 @@ export default function DashboardPage() {
                 <tr key={qname} className="border-t border-[var(--border)]">
                   <td className="py-1 font-mono text-white truncate max-w-xs">{qname}</td>
                   <td className="py-1 text-right tabular-nums text-[var(--text-muted)]">{hits}</td>
+                  <td className="py-1 pl-2 text-right w-16"><AllowButton domain={qname} /></td>
                 </tr>
               ))}
             </tbody>
@@ -519,5 +520,36 @@ function ListHealth() {
         )}
       </ul>
     </section>
+  );
+}
+
+/* ---------- Allow (whitelist) button ---------- */
+
+/** Whitelist a blocked domain in one click. */
+function AllowButton({ domain }: { domain: string }) {
+  const name = domain.replace(/\.$/, "").toLowerCase();
+  const [state, setState] = useState<"idle" | "busy" | "done" | "error">("idle");
+
+  async function allow() {
+    if (!confirm(`Allow ${name}? It is added to the whitelist and passes every blocklist.`)) return;
+    setState("busy");
+    try {
+      await api.post("/api/v1/dns/whitelist", { pattern: name, note: "Allowed from the DNS dashboard" });
+      setState("done");
+    } catch {
+      setState("error");
+    }
+  }
+
+  if (state === "done") return <span className="text-emerald-400">allowed</span>;
+  return (
+    <button
+      onClick={allow}
+      disabled={state === "busy"}
+      title={state === "error" ? "Could not whitelist it. Is it already on the whitelist?" : `Whitelist ${name}`}
+      className={`px-1.5 py-0.5 rounded hover:bg-emerald-600 hover:text-white disabled:opacity-50 ${state === "error" ? "text-red-400" : "text-[var(--text-muted)]"}`}
+    >
+      {state === "busy" ? "…" : "Allow"}
+    </button>
   );
 }

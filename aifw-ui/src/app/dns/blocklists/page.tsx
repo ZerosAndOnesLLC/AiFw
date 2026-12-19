@@ -4,6 +4,9 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import Help, { HelpBanner } from "../Help";
 import { api } from "@/lib/api";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { LookupPanel } from "./components/LookupPanel";
+import { PresetPanel } from "./components/PresetPanel";
+import type { Preset } from "./components/types";
 
 /* ---------- Types ---------- */
 
@@ -359,8 +362,28 @@ function SourcesTab() {
     return g;
   }, [sources]);
 
+  async function applyPreset(p: Preset) {
+    if (!confirm(`Apply the ${p.name} preset? These built-in lists are turned on: ${p.sources.join(", ")}. Every other built-in list is turned off. Lists you added stay as they are.`)) return;
+    setRefreshingAll(true);
+    try {
+      await api.post("/api/v1/dns/blocklists/preset", { id: p.id });
+      const outs = await api.post<RefreshOutcome[]>("/api/v1/dns/blocklists/refresh-all");
+      const ok = outs.filter((o) => o.ok).length;
+      showToast(`${p.name} preset applied: ${ok}/${outs.length} lists downloaded`, ok === outs.length);
+    } catch (e) {
+      showToast(String(e), false);
+    } finally {
+      setRefreshingAll(false);
+      await reload();
+    }
+  }
+
+  const noneEnabled = !loading && sources.every((s) => !s.enabled);
+
   return (
     <div className="space-y-4">
+      <LookupPanel />
+      <PresetPanel prominent={noneEnabled} busy={refreshingAll} onApply={applyPreset} />
       <div className="flex items-center justify-between">
         <div className="text-sm text-[var(--text-muted)]">
           {sources.filter((s) => s.enabled).length} enabled · {fmtNum(sources.reduce((a, s) => a + (s.enabled ? s.rule_count : 0), 0))} total rules
