@@ -135,6 +135,10 @@ Each source reports how healthy it is:
 
 The DNS dashboard lists failing, out-of-date and idle lists at the top.
 
+### Single-vendor lists
+
+**NetAPI Compromised Domains** (malware and phishing domains from one company's own detection plus CERT Polska, about 288,000 entries, updated daily) is available but off by default, and no preset turns it on. A single vendor's list hasn't been checked independently for false positives. If you enable it, watch the dashboard for a while and use the lookup tool to whitelist anything it gets wrong.
+
 ### Feed catalog updates
 
 The built-in lists come from a feed catalog. The AiFw daemon checks `https://aifw.zerosandones.us/catalog/v1/catalog.json` once a day. A newer catalog is applied only if its ML-DSA-65 (post-quantum) signature verifies against a key built into AiFw. Applying it fixes moved URLs, adds new lists (off by default) and removes retired ones, so a dead feed no longer has to wait for a release. Your enabled lists and actions are kept. `GET /api/v1/dns/blocklists/catalog` shows which catalog is in use.

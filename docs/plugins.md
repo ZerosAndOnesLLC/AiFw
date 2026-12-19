@@ -88,6 +88,9 @@ redacted or passphrase-encrypted on export, like every other credential.
   low false-positive rate. FireHOL Level 1 is a broader aggregate. CINS Army
   is aggressive. abuse.ch Feodo is off by default: it has held almost no
   addresses since March 2026.
+- **NetAPI compromised hosts** is offered but off by default. It lists addresses
+  that attacked one vendor's honeypots in the last 48 hours. Try it in *Log
+  only* mode first.
 - **Catalog.** The feed list comes from AiFw's signed feed catalog (see
   [DNS](/docs/dns/#feed-catalog-updates)), so a moved or dead feed is
   fixed without a release. New feeds appear in the form after the API

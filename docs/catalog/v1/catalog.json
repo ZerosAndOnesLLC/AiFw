@@ -1,7 +1,7 @@
 {
   "format": "aifw-feed-catalog",
   "version": 1,
-  "serial": 2026121901,
+  "serial": 2026121902,
   "dns_blocklists": [
     {
       "name": "StevenBlack Hosts",
@@ -74,6 +74,12 @@
       "category": "social",
       "url": "https://raw.githubusercontent.com/jmdugan/blocklists/master/corporations/facebook/all",
       "format": "domains"
+    },
+    {
+      "name": "NetAPI Compromised Domains",
+      "category": "malware",
+      "url": "https://netapi.com/api2/netapi-compromised-domains-hosts.txt",
+      "format": "hosts"
     },
     {
       "name": "Disconnect Tracking",
@@ -152,6 +158,14 @@
       "url": "https://cinsscore.com/list/ci-badguys.txt",
       "format": "lines",
       "description": "Up to 15,000 addresses with a poor Collective Intelligence score. More aggressive; occasional false positives.",
+      "default_on": false
+    },
+    {
+      "id": "netapi-compromised",
+      "name": "NetAPI compromised hosts",
+      "url": "https://netapi.com/api2/netapi-compromised-ips.txt",
+      "format": "lines",
+      "description": "Addresses that attacked NetAPI's honeypot sensors in the last 48 hours, updated hourly. A single vendor's own data, so off by default.",
       "default_on": false
     }
   ]
