@@ -1,7 +1,7 @@
 {
   "format": "aifw-feed-catalog",
   "version": 1,
-  "serial": 2026121902,
+  "serial": 2026121903,
   "dns_blocklists": [
     {
       "name": "StevenBlack Hosts",
@@ -67,13 +67,13 @@
       "name": "Smart-TV Tracking",
       "category": "tracking",
       "url": "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/master/SmartTV.txt",
-      "format": "hosts"
+      "format": "domains"
     },
     {
       "name": "Facebook (social)",
       "category": "social",
       "url": "https://raw.githubusercontent.com/jmdugan/blocklists/master/corporations/facebook/all",
-      "format": "domains"
+      "format": "hosts"
     },
     {
       "name": "NetAPI Compromised Domains",

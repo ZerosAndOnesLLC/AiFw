@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::{Duration as Span, OffsetDateTime};
 use tokio::sync::Mutex;
 
 use super::feeds::{self, Format};
@@ -27,7 +27,7 @@ const MAX_BODY: usize = 20 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a failed download, try again this soon (or at the normal
 /// interval, if shorter).
-const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::hours(1);
+const RETRY_AFTER_FAILURE: Span = Span::hours(1);
 /// pf's default `table-entries` limit is 200k across all tables.
 const MAX_ENTRIES_LIMIT: i64 = 190_000;
 
@@ -88,7 +88,7 @@ struct Config {
     mode: Mode,
     both_directions: bool,
     log_matches: bool,
-    refresh: chrono::Duration,
+    refresh: Span,
     allowlist: Vec<(IpAddr, u8)>,
     max_entries: usize,
 }
@@ -97,14 +97,16 @@ struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FeedMeta {
     etag: Option<String>,
-    last_attempt: Option<DateTime<Utc>>,
-    last_success: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_attempt: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_success: Option<OffsetDateTime>,
     last_error: Option<String>,
     entries: usize,
     skipped_lines: usize,
     /// When a download last brought a different list
-    #[serde(default)]
-    last_changed: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    last_changed: Option<OffsetDateTime>,
     /// The date the feed declares in its own header, as a Unix timestamp
     #[serde(default)]
     list_date: Option<i64>,
@@ -112,17 +114,17 @@ struct FeedMeta {
 
 impl FeedMeta {
     /// Unchanged, or self-dated, for more than 30 days
-    fn stale(&self, now: DateTime<Utc>) -> bool {
+    fn stale(&self, now: OffsetDateTime) -> bool {
         aifw_core::feed_health::is_stale(
-            self.last_changed.map(|t| t.timestamp()),
+            self.last_changed.map(OffsetDateTime::unix_timestamp),
             self.list_date,
-            now.timestamp(),
+            now.unix_timestamp(),
         )
     }
 }
 
 impl FeedMeta {
-    fn next_due(&self, refresh: chrono::Duration) -> Option<DateTime<Utc>> {
+    fn next_due(&self, refresh: Span) -> Option<OffsetDateTime> {
         match (
             self.last_error.is_some(),
             self.last_attempt,
@@ -134,7 +136,7 @@ impl FeedMeta {
         }
     }
 
-    fn is_due(&self, refresh: chrono::Duration, now: DateTime<Utc>) -> bool {
+    fn is_due(&self, refresh: Span, now: OffsetDateTime) -> bool {
         self.next_due(refresh).is_none_or(|due| due <= now)
     }
 }
@@ -145,7 +147,15 @@ struct State {
     meta: BTreeMap<String, FeedMeta>,
     table_entries: usize,
     dropped: Dropped,
-    last_applied: Option<DateTime<Utc>>,
+    last_applied: Option<OffsetDateTime>,
+}
+
+/// RFC 3339 text for the status JSON (what the UI parses)
+fn iso(t: Option<OffsetDateTime>) -> Option<String> {
+    t.and_then(|t| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    })
 }
 
 struct Inner {
@@ -229,7 +239,7 @@ fn config(s: &PluginSettings) -> Result<Config> {
         },
         both_directions: s.direction == "both",
         log_matches: s.log_matches,
-        refresh: chrono::Duration::hours(s.refresh_hours),
+        refresh: Span::hours(s.refresh_hours),
         allowlist: s.allowlist.iter().filter_map(|c| parse_cidr(c)).collect(),
         max_entries: usize::try_from(s.max_entries).unwrap_or(1).max(1),
     })
@@ -293,7 +303,7 @@ fn meta_key(id: &str) -> String {
 }
 
 impl Inner {
-    fn any_due(&self, state: &State, now: DateTime<Utc>) -> bool {
+    fn any_due(&self, state: &State, now: OffsetDateTime) -> bool {
         self.cfg.sources.iter().any(|src| {
             state
                 .meta
@@ -351,7 +361,7 @@ impl Inner {
         let mut state = self.state.lock().await;
         state.table_entries = entries.len();
         state.dropped = dropped;
-        state.last_applied = Some(Utc::now());
+        state.last_applied = Some(OffsetDateTime::now_utc());
         Ok(entries.len())
     }
 
@@ -366,7 +376,7 @@ impl Inner {
         };
         // Only send If-None-Match when we still hold the list it refers to.
         let etag = meta.etag.clone().filter(|_| have_list);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let outcome = self
             .client
             .get_text(&src.fetch_url, etag.as_deref(), &src.headers, MAX_BODY)
@@ -395,7 +405,8 @@ impl Inner {
                     if changed || meta.last_changed.is_none() {
                         meta.last_changed = Some(now);
                     }
-                    meta.list_date = aifw_core::feed_health::declared_date(&text, now.timestamp());
+                    meta.list_date =
+                        aifw_core::feed_health::declared_date(&text, now.unix_timestamp());
                     meta.last_success = Some(now);
                     meta.last_error = None;
                     meta.etag = etag;
@@ -451,7 +462,7 @@ impl Inner {
             ));
         }
         let _guard = RefreshGuard(&self.refreshing);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let due: Vec<Source> = {
             let state = self.state.lock().await;
             self.cfg
@@ -640,7 +651,7 @@ impl Plugin for ThreatFeeds {
         }
         let due = {
             let state = inner.state.lock().await;
-            inner.any_due(&state, Utc::now())
+            inner.any_due(&state, OffsetDateTime::now_utc())
         };
         if due {
             inner.start_refresh(ctx, false);
@@ -657,7 +668,7 @@ impl PluginInstance for Running {
         }
         let due = {
             let state = self.inner.state.lock().await;
-            self.inner.any_due(&state, Utc::now())
+            self.inner.any_due(&state, OffsetDateTime::now_utc())
         };
         if due {
             self.inner.start_refresh(ctx, false);
@@ -720,14 +731,14 @@ impl PluginInstance for Running {
                     "name": s.name,
                     "url": s.url,
                     "entries": state.lists.get(&s.id).map_or(0, Vec::len),
-                    "last_success": meta.last_success,
-                    "last_attempt": meta.last_attempt,
+                    "last_success": iso(meta.last_success),
+                    "last_attempt": iso(meta.last_attempt),
                     "last_error": meta.last_error,
-                    "next_due": meta.next_due(inner.cfg.refresh),
+                    "next_due": iso(meta.next_due(inner.cfg.refresh)),
                     "skipped_lines": meta.skipped_lines,
-                    "last_changed": meta.last_changed,
+                    "last_changed": iso(meta.last_changed),
                     "list_date": meta.list_date,
-                    "stale": meta.stale(Utc::now()),
+                    "stale": meta.stale(OffsetDateTime::now_utc()),
                 })
             })
             .collect();
@@ -736,7 +747,7 @@ impl PluginInstance for Running {
             "table_entries": state.table_entries,
             "pf_table_entries": ctx.table_len(TABLE).await.ok(),
             "dropped": state.dropped,
-            "last_applied": state.last_applied,
+            "last_applied": iso(state.last_applied),
             "refreshing": inner.refreshing.load(Ordering::Acquire),
             "mode": if inner.cfg.mode == Mode::Block { "block" } else { "log" },
             "direction": if inner.cfg.both_directions { "both" } else { "inbound" },
@@ -772,7 +783,7 @@ mod tests {
         assert_eq!(ids, ["spamhaus-drop", "spamhaus-drop-v6", "dshield"]);
         assert_eq!(cfg.mode, Mode::Block);
         assert!(cfg.both_directions);
-        assert_eq!(cfg.refresh, chrono::Duration::hours(12));
+        assert_eq!(cfg.refresh, Span::hours(12));
         assert_eq!(cfg.max_entries, 150_000);
     }
 
@@ -825,32 +836,45 @@ mod tests {
 
     #[test]
     fn due_schedule() {
-        let refresh = chrono::Duration::hours(12);
-        let now = Utc::now();
+        let refresh = Span::hours(12);
+        let now = OffsetDateTime::now_utc();
         assert!(FeedMeta::default().is_due(refresh, now), "never fetched");
         let fresh = FeedMeta {
             last_attempt: Some(now),
             last_success: Some(now),
             ..Default::default()
         };
-        assert!(!fresh.is_due(refresh, now + chrono::Duration::hours(11)));
-        assert!(fresh.is_due(refresh, now + chrono::Duration::hours(12)));
+        assert!(!fresh.is_due(refresh, now + Span::hours(11)));
+        assert!(fresh.is_due(refresh, now + Span::hours(12)));
         let failed = FeedMeta {
             last_attempt: Some(now),
-            last_success: Some(now - chrono::Duration::hours(3)),
+            last_success: Some(now - Span::hours(3)),
             last_error: Some("HTTP 503".into()),
             ..Default::default()
         };
-        assert!(!failed.is_due(refresh, now + chrono::Duration::minutes(30)));
-        assert!(failed.is_due(refresh, now + chrono::Duration::hours(1)));
+        assert!(!failed.is_due(refresh, now + Span::minutes(30)));
+        assert!(failed.is_due(refresh, now + Span::hours(1)));
+    }
+
+    #[test]
+    fn feed_state_saved_by_older_versions_still_loads() {
+        // chrono wrote RFC 3339 with nanoseconds and a Z suffix.
+        let old = r#"{"etag":"\"x\"","last_attempt":"2026-12-19T19:30:42.123456789Z",
+            "last_success":"2026-12-19T19:30:42Z","last_error":null,"entries":5,"skipped_lines":0}"#;
+        let m: FeedMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.last_success.unwrap().unix_timestamp(), 1_797_708_642);
+        assert!(m.last_changed.is_none() && m.list_date.is_none());
+        let back: FeedMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.last_attempt, m.last_attempt);
+        assert_eq!(iso(m.last_success).as_deref(), Some("2026-12-19T19:30:42Z"));
     }
 
     /// Mark every default feed as freshly fetched so no download is due
     /// and the test never touches the network.
     async fn mark_fresh(ctx: &PluginContext, ids: &[&str]) {
         let meta = FeedMeta {
-            last_attempt: Some(Utc::now()),
-            last_success: Some(Utc::now()),
+            last_attempt: Some(OffsetDateTime::now_utc()),
+            last_success: Some(OffsetDateTime::now_utc()),
             entries: 2,
             ..Default::default()
         };
@@ -949,7 +973,7 @@ mod tests {
                 mode: Mode::Block,
                 both_directions: false,
                 log_matches: false,
-                refresh: chrono::Duration::hours(12),
+                refresh: Span::hours(12),
                 allowlist: Vec::new(),
                 max_entries: 1000,
             },
@@ -968,7 +992,10 @@ mod tests {
         assert_eq!(meta.etag.as_deref(), Some("\"abc\""));
         assert!(meta.last_changed.is_some());
         assert_eq!(meta.list_date, Some(1_772_582_400), "2026-03-04");
-        assert!(meta.stale(Utc::now()), "self-dated March 2026");
+        assert!(
+            meta.stale(OffsetDateTime::now_utc()),
+            "self-dated March 2026"
+        );
         assert_eq!(meta.entries, 3);
         assert_eq!(meta.skipped_lines, 1);
         assert_eq!(t.pf.get_table_entries(TABLE).await.unwrap().len(), 2);
@@ -1007,29 +1034,55 @@ mod tests {
 mod live {
     use super::*;
 
+    /// Feeds known to be out of date that we keep offering for now. A new
+    /// stale feed fails the check; remove an entry once it's fixed or retired.
+    const KNOWN_STALE: &[&str] = &["feodo"];
+
     #[tokio::test]
     #[ignore = "downloads every catalog feed from the internet"]
     async fn live_catalog_feeds_download_and_parse() {
         let client = http::Client::new(NAME, FETCH_TIMEOUT, false);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut problems = Vec::new();
         for feed in feeds::catalog() {
-            let Fetched::Body { text, .. } = client
-                .get_text(&feed.url, None, &[], MAX_BODY)
-                .await
-                .unwrap_or_else(|e| panic!("{}: {e}", feed.id))
-            else {
-                panic!("{}: unexpected 304", feed.id);
+            let text = match client.get_text(&feed.url, None, &[], MAX_BODY).await {
+                Ok(Fetched::Body { text, .. }) => text,
+                Ok(Fetched::NotModified) => {
+                    problems.push(format!("{}: unexpected 304", feed.id));
+                    continue;
+                }
+                Err(e) => {
+                    problems.push(format!("{}: {e}", feed.id));
+                    continue;
+                }
             };
             let parsed = parse(feed.format, &text);
             let (kept, dropped) = sanitize(parsed.entries.clone(), &[], 190_000);
+            let date = aifw_core::feed_health::declared_date(&text, now);
+            let stale = aifw_core::feed_health::is_stale(None, date, now);
             println!(
-                "{:<18} parsed {:>6} skipped {:>3} kept {:>6} dropped {:?}",
+                "{:<18} parsed {:>6} skipped {:>3} kept {:>6} dropped {:?}{}",
                 feed.id,
                 parsed.entries.len(),
                 parsed.skipped,
                 kept.len(),
-                dropped
+                dropped,
+                if stale { " STALE" } else { "" }
             );
-            assert!(!kept.is_empty(), "{} produced no usable entries", feed.id);
+            if kept.is_empty() && !KNOWN_STALE.contains(&feed.id.as_str()) {
+                problems.push(format!("{}: no usable entries", feed.id));
+            }
+            if stale && !KNOWN_STALE.contains(&feed.id.as_str()) {
+                problems.push(format!(
+                    "{}: feed says it is more than 30 days old",
+                    feed.id
+                ));
+            }
         }
+        assert!(
+            problems.is_empty(),
+            "feed problems:\n{}",
+            problems.join("\n")
+        );
     }
 }

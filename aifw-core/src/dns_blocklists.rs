@@ -1092,6 +1092,11 @@ pub fn parse_body(body: &[u8], format: &str) -> HashSet<String> {
             if !d.contains('.') || d.contains(char::is_whitespace) {
                 continue;
             }
+            // An address is not a name: a hosts file read as `domains`
+            // would otherwise yield "0.0.0.0" and nothing else.
+            if d.parse::<std::net::IpAddr>().is_ok() {
+                continue;
+            }
             domains.insert(d.to_ascii_lowercase());
         }
     }
@@ -2528,6 +2533,18 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_never_taken_for_domains() {
+        // A hosts file mislabelled as `domains` (#780: the Facebook list).
+        let set = parse_body(
+            b"0.0.0.0 a.facebook.com\n0.0.0.0 b.facebook.com\n",
+            "domains",
+        );
+        assert!(set.is_empty(), "{set:?}");
+        let set = parse_body(b"0.0.0.0 a.facebook.com\n", "hosts");
+        assert!(set.contains("a.facebook.com"));
+    }
+
+    #[test]
     fn parses_adblock_format() {
         let body = b"||example.com^\n||ads.test/\n!comment\n";
         let set = parse_body(body, "adblock");
@@ -2581,5 +2598,66 @@ mod tests {
         s.insert("a.test".into());
         let body = build_rpz(&s, "redirect", Some("0.0.0.0"), "rpz.x");
         assert!(body.contains("a.test A 0.0.0.0\n"));
+    }
+}
+
+/// Live check of every DNS list in the built-in catalog — run with
+/// `cargo test -p aifw-core live_catalog -- --ignored`. The weekly
+/// feed-health workflow runs it and opens an issue when it fails.
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    /// Lists known to be out of date that we keep offering for now. A new
+    /// stale list fails the check; remove an entry once it's fixed or retired.
+    const KNOWN_STALE: &[&str] = &["NoCoin Mining"];
+
+    #[tokio::test]
+    #[ignore = "downloads every catalog DNS list from the internet"]
+    async fn live_catalog_lists_download_and_parse() {
+        let client = http_client();
+        let now = unix_now();
+        let mut problems = Vec::new();
+        for l in aifw_catalog::builtin()
+            .dns_blocklists
+            .iter()
+            .filter(|l| !l.retired)
+        {
+            let text = match fetch(&client, &l.url, None, &[]).await {
+                Ok(Fetched::Body { text, .. }) => text,
+                Ok(Fetched::NotModified) => {
+                    problems.push(format!("{}: unexpected 304", l.name));
+                    continue;
+                }
+                Err(e) => {
+                    problems.push(format!("{}: {e}", l.name));
+                    continue;
+                }
+            };
+            let n = parse_body(text.as_bytes(), &l.format).len();
+            let date = feed_health::declared_date(&text, now);
+            let stale = feed_health::is_stale(None, date, now);
+            println!(
+                "{:<28} {:>8} domains  list date {:<12} {}",
+                l.name,
+                n,
+                date.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+                if stale { "STALE" } else { "" }
+            );
+            if n < 10 {
+                problems.push(format!(
+                    "{}: only {n} domains parsed (wrong format in the catalog?)",
+                    l.name
+                ));
+            }
+            if stale && !KNOWN_STALE.contains(&l.name.as_str()) {
+                problems.push(format!("{}: list says it is more than 30 days old", l.name));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "feed problems:\n{}",
+            problems.join("\n")
+        );
     }
 }

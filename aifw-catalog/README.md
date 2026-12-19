@@ -25,6 +25,16 @@ feed can be fixed without a release (#780).
 3. Merge to `main`. The **Deploy GitHub Pages** workflow signs the catalog
    with the `AIFW_CATALOG_SIGNING_SEED` secret and publishes both files.
 
+## Weekly health check
+
+`.github/workflows/feed-health.yml` runs every Monday. It downloads every
+catalog list (`cargo test -p aifw-core --lib live_catalog -- --ignored` and
+`cargo test -p aifw-plugins live_catalog -- --ignored`). It fails on a
+download error, a list with almost no entries, or a list whose header says
+it is more than 30 days old. On failure it opens or comments on one
+`feed-health` issue. Lists we keep offering although they are stale are
+named in `KNOWN_STALE` in those tests (NoCoin Mining, feodo).
+
 ## One-time key setup
 
 Do these steps in order. If the secret exists before the key is in a
