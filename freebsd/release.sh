@@ -189,10 +189,26 @@ echo "Artifacts:"
 [ -n "$UPDATE_TARBALL" ]  && ls -lh "$UPDATE_TARBALL"
 echo ""
 
-# --- Create git tag if it doesn't exist ---
+# --- Tag: GitHub is the source of truth ---
+# The release may already exist with its tag (created on GitHub, e.g. by
+# `gh release create`, or by an earlier run on another clone). Checking only
+# the local repo then created a second local tag and the push was rejected,
+# aborting before any asset was uploaded. Whatever the tag's origin, it must
+# point at the commit these artifacts were built from.
 cd "$PROJECT_ROOT"
-if git rev-parse "$TAG" >/dev/null 2>&1; then
-    echo "Tag ${TAG} already exists"
+HEAD_COMMIT="$(git rev-parse HEAD)"
+# Peeled commit of an annotated tag (^{}), else the lightweight tag's own.
+REMOTE_TAG_COMMIT="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" \
+    | awk '{ c[$2] = $1 } END { t = "refs/tags/'"${TAG}"'"; print (c[t "^{}"] != "" ? c[t "^{}"] : c[t]) }')"
+if [ -n "$REMOTE_TAG_COMMIT" ]; then
+    [ "$REMOTE_TAG_COMMIT" = "$HEAD_COMMIT" ] || die "tag ${TAG} on GitHub points at ${REMOTE_TAG_COMMIT}, but these artifacts were built from ${HEAD_COMMIT}. Check out ${TAG} and rebuild."
+    echo "Tag ${TAG} already on GitHub at ${HEAD_COMMIT}; syncing the local tag"
+    git fetch -q origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+elif git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+    LOCAL_TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+    [ "$LOCAL_TAG_COMMIT" = "$HEAD_COMMIT" ] || die "local tag ${TAG} points at ${LOCAL_TAG_COMMIT}, but these artifacts were built from ${HEAD_COMMIT}."
+    echo "Pushing local tag ${TAG}..."
+    git push origin "$TAG"
 else
     echo "Creating tag ${TAG}..."
     git tag -a "$TAG" -m "AiFw ${VERSION}"
