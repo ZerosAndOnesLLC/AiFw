@@ -108,7 +108,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 url = "2"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 getrandom = "0.4"
-aws-lc-rs = "1"
+# 1.20 minimum: stable ML-DSA (`signature::ML_DSA_65`, `PqdsaKeyPair`) and
+# `PqdsaKeyPair::seed`, used by the signed feed catalog (aifw-catalog).
+# Cargo.lock is not committed, so an older lock elsewhere must be pushed up.
+aws-lc-rs = "1.20"
 # 0.23 turns on an `unsafe` SIMD engine by default; stick to the safe scalar one.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 
