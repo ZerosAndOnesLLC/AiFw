@@ -534,6 +534,8 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or_else(|e| error!("dns_blocklists migration failed: {e}"));
     aifw_core::dns_blocklists::spawn_scheduler(pool.clone());
     info!("DNS blocklist scheduler started");
+    // Signed feed catalog: fetched daily, applied to the built-in lists.
+    aifw_core::feed_catalog::spawn_updater(pool.clone());
 
     // ACME cert renewal scheduler — also daemon-owned. Sweeps certs flagged
     // for auto-renewal whose expiry is within the renew window, plus fires

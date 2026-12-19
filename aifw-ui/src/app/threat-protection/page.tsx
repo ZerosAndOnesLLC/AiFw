@@ -24,6 +24,14 @@ interface DnsState {
   sources: Source[];
 }
 
+interface CatalogStatus {
+  serial: number;
+  remote: boolean;
+  last_attempt: number | null;
+  last_error: string | null;
+  updates_enabled: boolean;
+}
+
 interface FeedsState {
   plugin: PluginSummary | null;
   status: ThreatFeedsStatusData | null;
@@ -38,6 +46,7 @@ export default function ThreatProtectionPage() {
   const canPlugins = permissions.has("plugins:read");
   const [dns, setDns] = useState<DnsState | null>(null);
   const [feeds, setFeeds] = useState<FeedsState | null>(null);
+  const [catalog, setCatalog] = useState<CatalogStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -49,6 +58,7 @@ export default function ThreatProtectionPage() {
           api.get<Source[]>("/api/v1/dns/blocklists"),
         ]);
         setDns({ enabled: schedule.enabled, sources });
+        setCatalog(await api.get<CatalogStatus>("/api/v1/dns/blocklists/catalog"));
       }
       if (canPlugins) {
         const { plugins } = await listPlugins();
@@ -80,6 +90,7 @@ export default function ThreatProtectionPage() {
         {canDns ? <DnsCard dns={dns} /> : <NoAccess title="DNS blocklists" />}
         {canPlugins ? <FeedsCard feeds={feeds} /> : <NoAccess title="IP threat feeds" />}
       </div>
+      {catalog && <CatalogLine c={catalog} />}
     </div>
   );
 }
@@ -185,4 +196,20 @@ function FeedsCard({ feeds }: { feeds: FeedsState | null }) {
 
 function Loading() {
   return <p className="text-xs text-[var(--text-muted)]">Loading…</p>;
+}
+
+/** Which feed catalog (the list of lists) is in use, and whether it updates. */
+function CatalogLine({ c }: { c: CatalogStatus }) {
+  return (
+    <p className="text-xs text-[var(--text-muted)]">
+      Feed catalog #{c.serial} ({c.remote ? "updated from aifw.zerosandones.us" : "built into this version"}).{" "}
+      {!c.updates_enabled
+        ? "Automatic catalog updates arrive with a later release."
+        : c.last_error
+          ? <span className="text-amber-300">Last update check failed: {c.last_error}</span>
+          : c.last_attempt
+            ? `Checked ${new Date(c.last_attempt * 1000).toLocaleString()}.`
+            : "Not checked yet."}
+    </p>
+  );
 }

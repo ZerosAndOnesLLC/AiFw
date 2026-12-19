@@ -384,94 +384,21 @@ pub async fn migrate(pool: &SqlitePool) -> aifw_common::Result<()> {
     .execute(pool)
     .await?;
 
-    seed_builtin_sources(pool).await?;
+    crate::feed_catalog::migrate(pool).await?;
+    sync_builtin_sources(pool).await?;
     Ok(())
 }
 
-async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let seeds: &[(&str, &str, &str, &str)] = &[
-        (
-            "StevenBlack Hosts",
-            "ads",
-            "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
-            "hosts",
-        ),
-        (
-            "OISD Big",
-            "ads",
-            "https://big.oisd.nl/domainswild",
-            "domains",
-        ),
-        (
-            "OISD NSFW",
-            "adult",
-            "https://nsfw.oisd.nl/domainswild",
-            "domains",
-        ),
-        (
-            "AdGuard DNS",
-            "ads",
-            "https://v.firebog.net/hosts/AdguardDNS.txt",
-            "domains",
-        ),
-        (
-            "EasyList",
-            "ads",
-            "https://v.firebog.net/hosts/Easylist.txt",
-            "domains",
-        ),
-        (
-            "EasyPrivacy",
-            "tracking",
-            "https://v.firebog.net/hosts/Easyprivacy.txt",
-            "domains",
-        ),
-        (
-            "URLhaus",
-            "malware",
-            // abuse.ch's own export needs an Auth-Key since 2026-10-21 (#780);
-            // this mirror republishes it every 12 hours without one.
-            "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
-            "hosts",
-        ),
-        (
-            "Prigent Malware",
-            "malware",
-            "https://v.firebog.net/hosts/Prigent-Malware.txt",
-            "domains",
-        ),
-        (
-            "Phishing Army",
-            "phishing",
-            "https://phishing.army/download/phishing_army_blocklist_extended.txt",
-            "domains",
-        ),
-        (
-            "NoCoin Mining",
-            "crypto",
-            "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/hosts.txt",
-            "hosts",
-        ),
-        (
-            "Smart-TV Tracking",
-            "tracking",
-            "https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/master/SmartTV.txt",
-            "hosts",
-        ),
-        (
-            "Facebook (social)",
-            "social",
-            "https://raw.githubusercontent.com/jmdugan/blocklists/master/corporations/facebook/all",
-            "domains",
-        ),
-    ];
-
-    // New built-ins are inserted disabled. A built-in that already exists
-    // takes the current URL/format/category, so a catalog fix reaches
-    // existing installs; its enabled/action settings are left alone, and the
-    // stored hash is cleared so the next refresh rebuilds the zone. Rows a
-    // user added under the same name (built_in = 0) are never touched.
-    for (name, category, url, format) in seeds {
+/// Make the built-in rows match the feed catalog in use
+/// ([`crate::feed_catalog::current`]). New lists are inserted disabled. An
+/// existing built-in takes the catalog's URL/format/category, so a catalog
+/// fix reaches installs; its enabled/action settings are left alone, and
+/// the stored hash and ETag are cleared so the next refresh rebuilds the
+/// zone. Lists the catalog marks retired are deleted with their zone file.
+/// Rows a user added under the same name (`built_in = 0`) are never touched
+pub async fn sync_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let catalog = crate::feed_catalog::current();
+    for l in catalog.dns_blocklists.iter().filter(|l| !l.retired) {
         sqlx::query(
             r#"
             INSERT INTO dns_blocklist_source
@@ -482,6 +409,7 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                 url         = excluded.url,
                 format      = excluded.format,
                 last_sha256 = NULL,
+                etag        = NULL,
                 last_error  = NULL
             WHERE dns_blocklist_source.built_in = 1
               AND (dns_blocklist_source.url <> excluded.url
@@ -489,43 +417,28 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
                    OR dns_blocklist_source.category <> excluded.category)
         "#,
         )
-        .bind(name)
-        .bind(category)
-        .bind(url)
-        .bind(format)
+        .bind(&l.name)
+        .bind(&l.category)
+        .bind(&l.url)
+        .bind(&l.format)
         .execute(pool)
         .await?;
     }
 
-    retire_builtin_sources(pool).await
-}
-
-/// Built-in sources that were dropped from the catalog because the list is
-/// gone or no longer maintained (#780). Retired rows are deleted on startup
-/// together with their RPZ file, whatever their enabled state.
-const RETIRED_BUILTINS: &[&str] = &[
-    // firebog 404; the upstream Disconnect list was last updated in 2015
-    "Disconnect Tracking",
-    // osint.digitalside.it no longer answers
-    "DigitalSide Threat",
-    // zerodot1.gitlab.io now requires a GitLab login
-    "CoinBlocker",
-];
-
-/// Delete retired built-in rows (never user-added ones) and their RPZ files,
-/// then ask rDNS to reload if anything was removed
-async fn retire_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut removed = 0usize;
-    for name in RETIRED_BUILTINS {
+    for l in catalog.dns_blocklists.iter().filter(|l| l.retired) {
         let ids: Vec<i64> = sqlx::query_scalar(
             "DELETE FROM dns_blocklist_source WHERE built_in = 1 AND name = ? RETURNING id",
         )
-        .bind(name)
+        .bind(&l.name)
         .fetch_all(pool)
         .await?;
         for id in ids {
             remove_blocklist_file(&rpz_path_for(id)).await;
-            tracing::info!("dns blocklists: retired built-in source {name:?} (id {id})");
+            tracing::info!(
+                "dns blocklists: retired built-in source {:?} (id {id})",
+                l.name
+            );
             removed += 1;
         }
     }

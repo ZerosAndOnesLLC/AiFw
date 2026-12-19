@@ -88,6 +88,10 @@ redacted or passphrase-encrypted on export, like every other credential.
   low false-positive rate. FireHOL Level 1 is a broader aggregate. CINS Army
   is aggressive. abuse.ch Feodo is off by default: it has held almost no
   addresses since March 2026.
+- **Catalog.** The feed list comes from AiFw's signed feed catalog (see
+  [DNS](/docs/dns/#feed-catalog-updates)), so a moved or dead feed is
+  fixed without a release. New feeds appear in the form after the API
+  restarts.
 - **Stale feeds.** The status page marks a feed *stale* when its contents
   haven't changed, or its own "Last updated" header is older than 30 days.
 - **Keyed feeds.** For a custom feed URL that needs an API key, put
@@ -256,7 +260,7 @@ aifw-plugins/src/builtin/
 ├── mod.rs                 # pub mod threat_feeds; pub use …
 └── threat_feeds/
     ├── mod.rs             # module docs + re-exports only
-    ├── feeds.rs           # the feed catalog
+    ├── feeds.rs           # the feeds offered, read from the signed feed catalog
     ├── parse.rs           # body parsing (pure, unit-tested)
     ├── sanitize.rs        # safety filtering (pure, unit-tested)
     └── plugin.rs          # the Plugin impl

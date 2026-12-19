@@ -30,6 +30,7 @@ pub mod dns_blocklists;
 /// [`RuleEngine`] — filter rule CRUD and application to the `aifw` pf anchor
 pub mod engine;
 pub mod error;
+pub mod feed_catalog;
 pub mod feed_health;
 /// [`GeoIpEngine`] — country-based blocking via GeoLite2 data and pf tables
 pub mod geoip;

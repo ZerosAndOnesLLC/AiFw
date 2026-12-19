@@ -358,6 +358,15 @@ impl PluginManager {
         }
     }
 
+    /// Restart a plugin with its stored config, e.g. after the feed catalog
+    /// it reads changed. A disabled plugin stays stopped
+    pub async fn restart(&self, name: &str) -> Result<()> {
+        let entry = self.core.entry(name)?.clone();
+        let mut life = entry.life.lock().await;
+        self.core.apply_locked(&entry, &mut life).await;
+        Ok(())
+    }
+
     // ---- operator changes ---------------------------------------------
 
     /// Enable or disable a plugin. Enabling validates the current settings

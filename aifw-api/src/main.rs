@@ -568,6 +568,10 @@ pub fn build_router(
             get(dns_blocklists::list_presets),
         )
         .route(
+            "/api/v1/dns/blocklists/catalog",
+            get(dns_blocklists::catalog_status),
+        )
+        .route(
             "/api/v1/dns/blocklists/{id}",
             get(dns_blocklists::get_source),
         )
@@ -1880,6 +1884,20 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Start enabled plugins and their event bridges (timer, audit log, …).
     plugins::start(state.clone()).await;
+
+    // The daemon applies newer signed feed catalogs; follow them here and
+    // restart the threat-feeds plugin so changed feed URLs take effect.
+    {
+        let mgr = state.plugin_manager.clone();
+        aifw_core::feed_catalog::spawn_reloader(state.pool.clone(), move || {
+            let mgr = mgr.clone();
+            async move {
+                if let Err(e) = mgr.restart("threat-feeds").await {
+                    tracing::warn!("restart threat-feeds after catalog update: {e}");
+                }
+            }
+        });
+    }
 
     // Geo-IP: load the GeoLite2 release from disk (or download it), apply
     // the country tables, and keep both current on a schedule.

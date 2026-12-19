@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::feeds::{self, CATALOG, Format};
+use super::feeds::{self, Format};
 use super::parse::{network, parse};
 use super::sanitize::{Dropped, sanitize};
 use crate::context::PluginContext;
@@ -190,11 +190,11 @@ fn config(s: &PluginSettings) -> Result<Config> {
         .iter()
         .filter_map(|id| feeds::find(id))
         .map(|f| Source {
-            id: f.id.to_string(),
-            name: f.name.to_string(),
-            url: f.url.to_string(),
+            id: f.id,
+            name: f.name,
+            fetch_url: f.url.clone(),
+            url: f.url,
             format: f.format,
-            fetch_url: f.url.to_string(),
             headers: Vec::new(),
             key: None,
         })
@@ -511,14 +511,15 @@ impl Plugin for ThreatFeeds {
     }
 
     fn settings_schema(&self) -> Vec<SettingField> {
-        let feed_options = CATALOG
+        let catalog = feeds::catalog();
+        let feed_options = catalog
             .iter()
-            .map(|f| SelectOption::new(f.id, f.name).help(f.description))
+            .map(|f| SelectOption::new(&f.id, &f.name).help(&f.description))
             .collect();
-        let defaults: Vec<&str> = CATALOG
+        let defaults: Vec<&str> = catalog
             .iter()
             .filter(|f| f.default_on)
-            .map(|f| f.id)
+            .map(|f| f.id.as_str())
             .collect();
         vec![
             SettingField::multi_select("feeds", "Feeds", feed_options, &defaults)
@@ -1010,9 +1011,9 @@ mod live {
     #[ignore = "downloads every catalog feed from the internet"]
     async fn live_catalog_feeds_download_and_parse() {
         let client = http::Client::new(NAME, FETCH_TIMEOUT, false);
-        for feed in CATALOG {
+        for feed in feeds::catalog() {
             let Fetched::Body { text, .. } = client
-                .get_text(feed.url, None, &[], MAX_BODY)
+                .get_text(&feed.url, None, &[], MAX_BODY)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", feed.id))
             else {

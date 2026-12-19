@@ -174,6 +174,13 @@ pub async fn apply_preset(
     ))
 }
 
+/// `GET /api/v1/dns/blocklists/catalog` — which feed catalog is in use
+pub async fn catalog_status(
+    State(state): State<AppState>,
+) -> Json<aifw_core::feed_catalog::CatalogStatus> {
+    Json(aifw_core::feed_catalog::status(&state.pool).await)
+}
+
 // ---- whitelist / custom blocks ----
 
 pub async fn list_whitelist(State(state): State<AppState>) -> Json<Vec<bl::PatternEntry>> {

@@ -135,6 +135,10 @@ Each source reports how healthy it is:
 
 The DNS dashboard lists failing, out-of-date and idle lists at the top.
 
+### Feed catalog updates
+
+The built-in lists come from a feed catalog. The AiFw daemon checks `https://aifw.zerosandones.us/catalog/v1/catalog.json` once a day. A newer catalog is applied only if its ML-DSA-65 (post-quantum) signature verifies against a key built into AiFw. Applying it fixes moved URLs, adds new lists (off by default) and removes retired ones, so a dead feed no longer has to wait for a release. Your enabled lists and actions are kept. `GET /api/v1/dns/blocklists/catalog` shows which catalog is in use.
+
 ### Lists that need an API key
 
 Some providers want a key. Set `auth_key` when you create or update a source. It is stored encrypted, and the API only ever reports `has_auth_key`. Put `{auth_key}` in the URL where the key goes, or set `auth_header` to send it in a header:
