@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Help, { HelpBanner } from "../Help";
-import { getWsTicket } from "@/lib/api";
+import { api, getWsTicket } from "@/lib/api";
 
 /* ---------- Types ---------- */
 
@@ -50,6 +50,15 @@ interface TickPoint {
 }
 
 const HISTORY = 120; // seconds
+
+interface SourceHealth {
+  id: number;
+  name: string;
+  enabled: boolean;
+  last_error: string | null;
+  stale: boolean;
+  idle: boolean;
+}
 
 /* ---------- Helpers ---------- */
 
@@ -269,6 +278,8 @@ export default function DashboardPage() {
         </p>
       </HelpBanner>
 
+      <ListHealth />
+
       {/* Tiles */}
       <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
         <Tile label="QPS (1m avg)" value={qpsAvg1m.toFixed(1)} />
@@ -457,5 +468,56 @@ function QpsChart({ history }: { history: TickPoint[] }) {
       <path d={totalLine} fill="none" stroke="rgba(255,255,255,0.6)" strokeWidth={1} />
       <text x={PAD + 2} y={12} fontSize={10} fill="#9ca3af">peak {max.toFixed(1)} qps</text>
     </svg>
+  );
+}
+
+/* ---------- List health ---------- */
+
+/** Failing and out-of-date blocklists. Renders nothing when all is well. */
+function ListHealth() {
+  const [sources, setSources] = useState<SourceHealth[] | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.get<SourceHealth[]>("/api/v1/dns/blocklists")
+      .then((data) => { if (live) setSources(data); })
+      .catch(() => { /* the blocklists page reports load errors */ });
+    return () => { live = false; };
+  }, []);
+
+  if (!sources) return null;
+  const enabled = sources.filter((s) => s.enabled);
+  const failing = enabled.filter((s) => s.last_error);
+  const stale = enabled.filter((s) => s.stale && !s.last_error);
+  const idle = enabled.filter((s) => s.idle);
+  if (!failing.length && !stale.length && !idle.length) return null;
+
+  return (
+    <section className={`rounded-lg border p-3 text-sm ${failing.length ? "border-red-500/40 bg-red-500/10" : "border-amber-500/40 bg-amber-500/10"}`}>
+      <div className="flex items-center justify-between mb-1">
+        <h2 className="font-semibold text-white flex items-center gap-2">
+          Blocklist health
+          <Help title="Blocklist health" size="xs">
+            <p><b>Failing</b>: the last download didn&apos;t work. The previous version is still in use and AiFw retries within the hour.</p>
+            <p><b>Out of date</b>: the list hasn&apos;t changed, or says it hasn&apos;t been updated, in 30 days.</p>
+            <p><b>No hits</b>: enabled for 30 days without blocking anything.</p>
+          </Help>
+        </h2>
+        <a className="text-xs text-blue-400 hover:underline" href="/dns/blocklists/">Manage blocklists →</a>
+      </div>
+      <ul className="space-y-0.5">
+        {failing.map((s) => (
+          <li key={`f${s.id}`} className="text-red-200"><b>{s.name}</b> is failing: <span className="text-red-300/80">{s.last_error}</span></li>
+        ))}
+        {stale.map((s) => (
+          <li key={`s${s.id}`} className="text-amber-200"><b>{s.name}</b> is out of date.</li>
+        ))}
+        {idle.length > 0 && (
+          <li className="text-[var(--text-muted)]">
+            No hits in 30 days: {idle.map((s) => s.name).join(", ")}.
+          </li>
+        )}
+      </ul>
+    </section>
   );
 }

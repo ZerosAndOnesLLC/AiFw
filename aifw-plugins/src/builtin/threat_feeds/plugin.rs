@@ -102,6 +102,23 @@ struct FeedMeta {
     last_error: Option<String>,
     entries: usize,
     skipped_lines: usize,
+    /// When a download last brought a different list
+    #[serde(default)]
+    last_changed: Option<DateTime<Utc>>,
+    /// The date the feed declares in its own header, as a Unix timestamp
+    #[serde(default)]
+    list_date: Option<i64>,
+}
+
+impl FeedMeta {
+    /// Unchanged, or self-dated, for more than 30 days
+    fn stale(&self, now: DateTime<Utc>) -> bool {
+        aifw_core::feed_health::is_stale(
+            self.last_changed.map(|t| t.timestamp()),
+            self.list_date,
+            now.timestamp(),
+        )
+    }
 }
 
 impl FeedMeta {
@@ -373,6 +390,12 @@ impl Inner {
                     meta.last_error = Some(msg.clone());
                     msg
                 } else {
+                    let changed =
+                        self.state.lock().await.lists.get(&src.id) != Some(&parsed.entries);
+                    if changed || meta.last_changed.is_none() {
+                        meta.last_changed = Some(now);
+                    }
+                    meta.list_date = aifw_core::feed_health::declared_date(&text, now.timestamp());
                     meta.last_success = Some(now);
                     meta.last_error = None;
                     meta.etag = etag;
@@ -701,6 +724,9 @@ impl PluginInstance for Running {
                     "last_error": meta.last_error,
                     "next_due": meta.next_due(inner.cfg.refresh),
                     "skipped_lines": meta.skipped_lines,
+                    "last_changed": meta.last_changed,
+                    "list_date": meta.list_date,
+                    "stale": meta.stale(Utc::now()),
                 })
             })
             .collect();
@@ -902,7 +928,7 @@ mod tests {
         let seen = srv.run(vec![
             Reply::body(
                 200,
-                "# comment\nnot-an-address\n1.2.3.0/24\n5.6.7.8\n10.0.0.1\n",
+                "# Last updated: 2026-03-04 14:28:39 UTC\nnot-an-address\n1.2.3.0/24\n5.6.7.8\n10.0.0.1\n",
             )
             .header("ETag", "\"abc\""),
         ]);
@@ -939,6 +965,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(meta.etag.as_deref(), Some("\"abc\""));
+        assert!(meta.last_changed.is_some());
+        assert_eq!(meta.list_date, Some(1_772_582_400), "2026-03-04");
+        assert!(meta.stale(Utc::now()), "self-dated March 2026");
         assert_eq!(meta.entries, 3);
         assert_eq!(meta.skipped_lines, 1);
         assert_eq!(t.pf.get_table_entries(TABLE).await.unwrap().len(), 2);

@@ -24,6 +24,13 @@ interface BlocklistSource {
   last_attempt: number | null;
   has_auth_key: boolean;
   auth_header: string | null;
+  last_changed: number | null;
+  list_date: number | null;
+  unique_count: number | null;
+  last_hit_at: number | null;
+  hit_tracking_since: number | null;
+  stale: boolean;
+  idle: boolean;
 }
 
 interface BlocklistSchedule {
@@ -59,6 +66,23 @@ function fmtTime(t: number | null): string {
 
 function fmtNum(n: number): string {
   return new Intl.NumberFormat().format(n);
+}
+
+function fmtDate(t: number | null): string {
+  return t ? new Date(t * 1000).toLocaleDateString() : "unknown";
+}
+
+function staleReason(s: BlocklistSource): string {
+  const parts: string[] = [];
+  if (s.list_date) parts.push(`the list says it was last updated ${fmtDate(s.list_date)}`);
+  if (s.last_changed) parts.push(`its contents last changed ${fmtDate(s.last_changed)}`);
+  return `Out of date: ${parts.join("; ") || "no recent changes"}. It may no longer be maintained.`;
+}
+
+function idleReason(s: BlocklistSource): string {
+  return s.last_hit_at
+    ? `No blocks since ${fmtDate(s.last_hit_at)}. Turning it off would cost nothing.`
+    : `No blocks since tracking started ${fmtDate(s.hit_tracking_since)}. Turning it off would cost nothing.`;
 }
 
 const DOMAIN_RE = /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
@@ -380,6 +404,12 @@ function SourcesTab() {
                 <th className="px-3 py-2">Format</th>
                 <th className="px-3 py-2">Action</th>
                 <th className="px-3 py-2 text-right">Rules</th>
+                <th className="px-3 py-2 text-right">
+                  <span className="inline-flex items-center gap-1">Unique <Help title="Unique entries" size="xs">
+                    Entries no other enabled list blocks. A list with few unique entries adds little on top of the others.
+                    Updated after each refresh.
+                  </Help></span>
+                </th>
                 <th className="px-3 py-2">Last update</th>
                 <th className="px-3 py-2 w-32"></th>
               </tr>
@@ -395,9 +425,16 @@ function SourcesTab() {
                       {s.name}{" "}
                       {s.built_in && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-blue-500/20 text-blue-300">built-in</span>}
                       {s.has_auth_key && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-amber-500/20 text-amber-300" title={s.auth_header ? `Sent in ${s.auth_header}` : "Used in the URL"}>key set</span>}
+                      {s.stale && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-amber-500/20 text-amber-300" title={staleReason(s)}>stale</span>}
+                      {s.idle && <span className="text-[10px] uppercase ml-1 px-1 rounded bg-slate-500/30 text-slate-300" title={idleReason(s)}>no hits 30d</span>}
                     </div>
                     <div className="text-[10px] text-[var(--text-muted)] truncate max-w-md" title={s.url}>{s.url}</div>
-                    {s.last_error && <div className="text-[10px] text-red-400">⚠ {s.last_error}</div>}
+                    {s.last_error && (
+                      <div className="text-[10px] text-red-400">
+                        ⚠ {s.last_error}
+                        {s.enabled && <span className="text-[var(--text-muted)]"> · retried automatically within the hour</span>}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-[var(--text-muted)]">{s.format}</td>
                   <td className="px-3 py-2">
@@ -413,6 +450,9 @@ function SourcesTab() {
                     </select>
                   </td>
                   <td className="px-3 py-2 text-right tabular-nums">{fmtNum(s.rule_count)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums text-[var(--text-muted)]" title={s.last_hit_at ? `Last block ${fmtTime(s.last_hit_at)}` : undefined}>
+                    {s.enabled && s.unique_count !== null ? fmtNum(s.unique_count) : "—"}
+                  </td>
                   <td className="px-3 py-2 text-xs text-[var(--text-muted)]">{fmtTime(s.last_updated)}</td>
                   <td className="px-3 py-2 text-right">
                     <button

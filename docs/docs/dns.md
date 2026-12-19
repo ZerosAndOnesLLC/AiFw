@@ -114,6 +114,16 @@ A source has a name and a URL pointing at any standard hosts-file or domain-list
 
 Downloads must use a public `https://` URL. AiFw sends the list's last `ETag`, so a list that hasn't changed isn't downloaded again. A download that fails leaves the list's current version in place. A failed download shows the HTTP status and the server's plain-text explanation on the source. A download is also refused when it is a web page instead of a list, or when it contains no domains. A scheduled refresh also holds back a list that shrank by more than half; refresh it by hand to accept it. A failed source is retried after an hour instead of at the next scheduled run.
 
+### List health
+
+Each source reports how healthy it is:
+
+- `stale` — enabled, and either its contents haven't changed in 30 days or the list's own header ("Last updated: …") is more than 30 days old. `last_changed` and `list_date` hold the two dates.
+- `idle` — enabled for 30 days without blocking anything. AiFw reads rDNS's per-list hit counters every 10 minutes and records `last_hit_at`.
+- `unique_count` — entries no other enabled list has, recomputed after each refresh. A list with few unique entries adds little on top of the others.
+
+The DNS dashboard lists failing, out-of-date and idle lists at the top.
+
 ### Lists that need an API key
 
 Some providers want a key. Set `auth_key` when you create or update a source. It is stored encrypted, and the API only ever reports `has_auth_key`. Put `{auth_key}` in the URL where the key goes, or set `auth_header` to send it in a header:

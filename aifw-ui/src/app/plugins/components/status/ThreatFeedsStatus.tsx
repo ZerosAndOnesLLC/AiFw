@@ -12,6 +12,16 @@ interface FeedStatus {
   last_error: string | null;
   next_due: string | null;
   skipped_lines: number;
+  last_changed: string | null;
+  list_date: number | null;
+  stale: boolean;
+}
+
+function staleReason(f: FeedStatus): string {
+  const parts: string[] = [];
+  if (f.list_date) parts.push(`the feed says it was last updated ${new Date(f.list_date * 1000).toLocaleDateString()}`);
+  if (f.last_changed) parts.push(`its contents last changed ${relativeTime(f.last_changed)}`);
+  return `Out of date: ${parts.join("; ") || "no recent changes"}. Consider another feed.`;
 }
 
 export interface ThreatFeedsStatusData {
@@ -33,7 +43,7 @@ export interface ThreatFeedsStatusData {
 }
 
 export function ThreatFeedsStatus({ s }: { s: ThreatFeedsStatusData }) {
-  const healthy = s.feeds.filter((f) => !f.last_error && f.last_success).length;
+  const healthy = s.feeds.filter((f) => !f.last_error && f.last_success && !f.stale).length;
   const d = s.dropped;
   const skipped: [string, number][] = [
     ["private / bogon", d.non_public],
@@ -91,8 +101,16 @@ export function ThreatFeedsStatus({ s }: { s: ThreatFeedsStatusData }) {
             {s.feeds.map((f) => (
               <tr key={f.id}>
                 <td className="px-3 py-2">
-                  <div className="text-[var(--text-primary)] break-all">{f.name}</div>
+                  <div className="text-[var(--text-primary)] break-all">
+                    {f.name}
+                    {f.stale && (
+                      <span className="ml-2 text-[10px] uppercase px-1 rounded bg-amber-500/20 text-amber-300" title={staleReason(f)}>
+                        stale
+                      </span>
+                    )}
+                  </div>
                   {f.last_error && <div className="text-xs text-red-400">{f.last_error}</div>}
+                  {f.stale && <div className="text-xs text-amber-300/80">{staleReason(f)}</div>}
                 </td>
                 <td className="px-3 py-2 text-right tabular-nums">{f.entries.toLocaleString()}</td>
                 <td className="px-3 py-2 text-[var(--text-secondary)]">

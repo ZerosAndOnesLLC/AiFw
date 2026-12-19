@@ -94,6 +94,7 @@ pub async fn refresh_one(
     let outcome = bl::refresh_source(&state.pool, id).await;
     if outcome.ok {
         let _ = bl::trigger_rdns_reload().await;
+        bl::update_unique_counts(&state.pool).await;
     }
     Json(outcome)
 }

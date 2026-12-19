@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
+use crate::feed_health;
 use crate::outbound_http::{
     AUTH_KEY_PLACEHOLDER, Client, Fetched, apply_auth, scrub_key, validate_auth_header,
     validate_auth_key,
@@ -38,6 +39,10 @@ const HTTP_TIMEOUT_SECS: u64 = 60;
 const RETRY_AFTER_FAILURE_SECS: i64 = 3600;
 /// Lists smaller than this skip the shrink check: small lists swing a lot
 const SHRINK_CHECK_MIN_RULES: i64 = 100;
+/// An enabled list with no hits for this long is flagged as idle
+const IDLE_AFTER_SECS: i64 = 30 * 86_400;
+/// The scheduler reads rDNS hit counters every this many 60 s ticks
+const HIT_TRACK_EVERY_TICKS: u64 = 10;
 
 // ============================================================================
 // Types
@@ -86,6 +91,23 @@ pub struct BlocklistSource {
     /// The API key, sealed with [`crate::secrets::seal`]
     #[serde(skip)]
     pub auth_key: Option<String>,
+    /// Unix timestamp of the last refresh that brought a different list
+    pub last_changed: Option<i64>,
+    /// Date the list declares in its own header ("Last updated: …"), if any
+    pub list_date: Option<i64>,
+    /// Entries no other enabled list has, as of the last refresh-all
+    pub unique_count: Option<i64>,
+    /// Unix timestamp of the last time rDNS reported a hit on this list
+    pub last_hit_at: Option<i64>,
+    /// When hit tracking started for this list (reset when it is disabled)
+    pub hit_tracking_since: Option<i64>,
+    /// Last rDNS hit counter seen for this list's zone
+    #[serde(skip)]
+    pub hits_seen: Option<i64>,
+    /// Enabled, and unchanged (or self-dated) for more than 30 days
+    pub stale: bool,
+    /// Enabled and tracked for 30 days without blocking anything
+    pub idle: bool,
 }
 
 /// Request body for creating a blocklist source (`POST` via the API).
@@ -287,6 +309,26 @@ pub async fn migrate(pool: &SqlitePool) -> aifw_common::Result<()> {
     crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "auth_key", "TEXT").await?;
     crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "auth_header", "TEXT")
         .await?;
+    // List health: change/declared dates, unique entries, hit tracking.
+    for column in [
+        "last_changed",
+        "list_date",
+        "unique_count",
+        "last_hit_at",
+        "hit_tracking_since",
+        "hits_seen",
+    ] {
+        crate::schema::add_column_if_missing(pool, "dns_blocklist_source", column, "INTEGER")
+            .await?;
+    }
+    // Rows refreshed before last_changed existed: assume the last refresh
+    // was the last change, so they don't all show as stale at once.
+    sqlx::query(
+        "UPDATE dns_blocklist_source SET last_changed = last_updated \
+         WHERE last_changed IS NULL AND last_updated IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
 
     sqlx::query(
         r#"
@@ -630,10 +672,11 @@ pub fn validate_pattern(p: &str) -> Result<(), String> {
 /// `CREATE TABLE` schema order and cover every field `row_to_source` reads.
 const DNS_BLOCKLIST_SOURCE_COLUMNS: &str = "id, name, category, url, format, enabled, \
     action, redirect_ip, last_updated, last_sha256, rule_count, last_error, built_in, \
-    last_attempt, etag, auth_key, auth_header";
+    last_attempt, etag, auth_key, auth_header, last_changed, list_date, unique_count, \
+    last_hit_at, hit_tracking_since, hits_seen";
 
 fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
-    BlocklistSource {
+    let mut src = BlocklistSource {
         id: row.get("id"),
         name: row.get("name"),
         category: row.get("category"),
@@ -654,7 +697,28 @@ fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
             .is_some_and(|k| !k.is_empty()),
         auth_header: row.get("auth_header"),
         auth_key: row.get("auth_key"),
-    }
+        last_changed: row.get("last_changed"),
+        list_date: row.get("list_date"),
+        unique_count: row.get("unique_count"),
+        last_hit_at: row.get("last_hit_at"),
+        hit_tracking_since: row.get("hit_tracking_since"),
+        hits_seen: row.get("hits_seen"),
+        stale: false,
+        idle: false,
+    };
+    set_health_flags(&mut src, unix_now());
+    src
+}
+
+/// Fill in the derived `stale` / `idle` flags as of `now`. Only enabled
+/// lists that have been loaded are judged
+fn set_health_flags(s: &mut BlocklistSource, now: i64) {
+    let active = s.enabled && s.rule_count > 0;
+    s.stale = active && feed_health::is_stale(s.last_changed, s.list_date, now);
+    s.idle = active
+        && s.last_hit_at
+            .or(s.hit_tracking_since)
+            .is_some_and(|t| now - t > IDLE_AFTER_SECS);
 }
 
 /// Fetch one blocklist source by row id. None if missing or on a query error
@@ -898,6 +962,14 @@ pub async fn update_source(
     .map_err(|e| e.to_string())?;
 
     if !enabled {
+        // Idle time is measured from when the list is next enabled.
+        let _ = sqlx::query(
+            "UPDATE dns_blocklist_source \
+             SET hit_tracking_since = NULL, hits_seen = NULL, last_hit_at = NULL WHERE id = ?",
+        )
+        .bind(id)
+        .execute(pool)
+        .await;
         remove_blocklist_file(&rpz_path_for(id)).await;
         let _ = trigger_rdns_reload().await;
     }
@@ -1351,25 +1423,41 @@ async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) ->
         return outcome;
     }
 
-    record_success(pool, id, rule_count, &sha, new_etag.as_deref()).await;
+    let list_date = feed_health::declared_date(&text, unix_now());
+    record_success(pool, id, rule_count, &sha, new_etag.as_deref(), list_date).await;
     outcome.ok = true;
     outcome.rule_count = rule_count;
     outcome
 }
 
-async fn record_success(pool: &SqlitePool, id: i64, rules: i64, sha: &str, etag: Option<&str>) {
+/// A new list body was written. `last_changed` moves when the body differs
+/// from the one behind the previous zone (a URL change clears that hash, so
+/// the first download of a new URL counts as a change)
+async fn record_success(
+    pool: &SqlitePool,
+    id: i64,
+    rules: i64,
+    sha: &str,
+    etag: Option<&str>,
+    list_date: Option<i64>,
+) {
     let now = unix_now();
     let _ = sqlx::query(
         r#"
         UPDATE dns_blocklist_source
-           SET last_updated = ?, last_sha256 = ?, rule_count = ?, last_error = NULL, etag = ?
+           SET last_updated = ?, rule_count = ?, last_error = NULL, etag = ?, list_date = ?,
+               last_changed = CASE WHEN last_sha256 IS ? THEN last_changed ELSE ? END,
+               last_sha256 = ?
          WHERE id = ?
     "#,
     )
     .bind(now)
-    .bind(sha)
     .bind(rules)
     .bind(etag)
+    .bind(list_date)
+    .bind(sha)
+    .bind(now)
+    .bind(sha)
     .bind(id)
     .execute(pool)
     .await;
@@ -1534,6 +1622,7 @@ async fn refresh_all_with(pool: &SqlitePool, accept_shrink: bool) -> Vec<Refresh
     if let Err(e) = rebuild_custom_rpz(pool).await {
         tracing::warn!("rebuild custom.rpz failed: {}", e);
     }
+    update_unique_counts(pool).await;
     if let Err(e) = trigger_rdns_reload().await {
         tracing::warn!("rdns reload failed: {}", e);
     }
@@ -1542,19 +1631,192 @@ async fn refresh_all_with(pool: &SqlitePool, accept_shrink: bool) -> Vec<Refresh
 
 /// Send `reload-rpz` to the rDNS control socket and return the response.
 pub async fn trigger_rdns_reload() -> std::io::Result<String> {
+    rdns_control("reload-rpz").await
+}
+
+// ============================================================================
+// Scheduler — owned by the daemon, not the API
+// ============================================================================
+
+/// Domains in one RPZ zone file, in file order. Zone files written by
+/// [`build_rpz`] are sorted, which [`unique_counts`] relies on
+fn zone_domains(path: &std::path::Path) -> std::io::Result<impl Iterator<Item = String> + use<>> {
+    use std::io::BufRead;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    Ok(file.lines().map_while(Result::ok).filter_map(|l| {
+        if l.starts_with(['$', '@', ' ', '\t', ';']) {
+            return None;
+        }
+        l.split_whitespace().next().map(str::to_string)
+    }))
+}
+
+/// For each sorted domain stream, how many of its domains appear in no other
+/// stream. A k-way merge, so memory stays O(streams) however big the lists
+fn unique_counts<I: Iterator<Item = String>>(streams: Vec<I>) -> Vec<i64> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut counts = vec![0i64; streams.len()];
+    let mut streams = streams;
+    let mut heap = BinaryHeap::new();
+    for (i, s) in streams.iter_mut().enumerate() {
+        if let Some(d) = s.next() {
+            heap.push(Reverse((d, i)));
+        }
+    }
+    while let Some(Reverse((domain, i))) = heap.pop() {
+        let mut holders = vec![i];
+        while heap.peek().is_some_and(|Reverse((d, _))| *d == domain) {
+            if let Some(Reverse((_, j))) = heap.pop() {
+                holders.push(j);
+            }
+        }
+        // A list can repeat a domain only in hand-written rpz zones; count
+        // distinct lists.
+        holders.sort_unstable();
+        holders.dedup();
+        if let [only] = holders[..] {
+            counts[only] += 1;
+        }
+        for j in holders {
+            // Skip repeats of the same domain within one stream.
+            for next in streams[j].by_ref() {
+                if next != domain {
+                    heap.push(Reverse((next, j)));
+                    break;
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Recompute `unique_count` for every enabled, loaded source whose zone
+/// AiFw built (raw `rpz` sources are skipped: their files aren't sorted)
+pub async fn update_unique_counts(pool: &SqlitePool) {
+    let sources: Vec<i64> = load_all_sources(pool)
+        .await
+        .into_iter()
+        .filter(|s| s.enabled && s.format != "rpz" && rpz_path_for(s.id).exists())
+        .map(|s| s.id)
+        .collect();
+    let ids = sources.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        let streams: std::io::Result<Vec<_>> = ids
+            .iter()
+            .map(|id| zone_domains(&rpz_path_for(*id)))
+            .collect();
+        streams.map(unique_counts)
+    })
+    .await;
+    let counts = match counts {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            tracing::warn!("unique blocklist entries: reading zones failed: {e}");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("unique blocklist entries: task failed: {e}");
+            return;
+        }
+    };
+    let _ = sqlx::query("UPDATE dns_blocklist_source SET unique_count = NULL")
+        .execute(pool)
+        .await;
+    for (id, n) in sources.into_iter().zip(counts) {
+        let _ = sqlx::query("UPDATE dns_blocklist_source SET unique_count = ? WHERE id = ?")
+            .bind(n)
+            .bind(id)
+            .execute(pool)
+            .await;
+    }
+}
+
+/// Source id behind an rDNS zone name (`rpz.blocklist-7` or `…-7.`)
+fn zone_source_id(zone: &str) -> Option<i64> {
+    zone.trim_end_matches('.')
+        .strip_prefix("rpz.blocklist-")?
+        .parse()
+        .ok()
+}
+
+/// New hit-tracking state for a source given the zone's current rDNS hit
+/// counter: `(hit_tracking_since, hits_seen, last_hit_at)`. rDNS counters
+/// restart at zero, so a lower count than last time means a reset
+fn next_hit_state(
+    since: Option<i64>,
+    seen: Option<i64>,
+    last_hit: Option<i64>,
+    hits: i64,
+    now: i64,
+) -> (i64, i64, Option<i64>) {
+    let hit = match seen {
+        None => hits > 0,
+        Some(prev) if hits < prev => hits > 0,
+        Some(prev) => hits > prev,
+    };
+    (
+        since.unwrap_or(now),
+        hits,
+        if hit { Some(now) } else { last_hit },
+    )
+}
+
+/// Read per-zone hit counters from rDNS and record when each list last
+/// blocked something. Quietly does nothing when rDNS can't be reached
+pub async fn track_hits(pool: &SqlitePool) {
+    let Ok(line) = rdns_control("stats-json").await else {
+        return;
+    };
+    let Ok(stats) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return;
+    };
+    let Some(zones) = stats["rpz"]["per_zone"].as_array() else {
+        return;
+    };
+    let now = unix_now();
+    for z in zones {
+        let (Some(id), Some(hits)) = (
+            z["name"].as_str().and_then(zone_source_id),
+            z["hits"].as_i64(),
+        ) else {
+            continue;
+        };
+        let Some(src) = load_source(pool, id).await.filter(|s| s.enabled) else {
+            continue;
+        };
+        let (since, seen, last_hit) = next_hit_state(
+            src.hit_tracking_since,
+            src.hits_seen,
+            src.last_hit_at,
+            hits,
+            now,
+        );
+        let _ = sqlx::query(
+            "UPDATE dns_blocklist_source \
+             SET hit_tracking_since = ?, hits_seen = ?, last_hit_at = ? WHERE id = ?",
+        )
+        .bind(since)
+        .bind(seen)
+        .bind(last_hit)
+        .bind(id)
+        .execute(pool)
+        .await;
+    }
+}
+
+/// Send one command to the rDNS control socket and return its reply line
+async fn rdns_control(cmd: &str) -> std::io::Result<String> {
     let stream = tokio::net::UnixStream::connect(CONTROL_SOCKET).await?;
     let (reader, mut writer) = stream.into_split();
-    writer.write_all(b"reload-rpz\n").await?;
+    writer.write_all(cmd.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
     writer.flush().await?;
     let mut br = BufReader::new(reader);
     let mut line = String::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line)).await;
     Ok(line.trim().to_string())
 }
-
-// ============================================================================
-// Scheduler — owned by the daemon, not the API
-// ============================================================================
 
 /// Retry sources whose last refresh failed at least an hour ago, then
 /// reload rDNS if any of them recovered
@@ -1600,9 +1862,14 @@ pub fn spawn_scheduler(pool: SqlitePool) {
         let mut last_check = chrono::Utc::now();
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.tick().await;
+        let mut ticks: u64 = 0;
         loop {
             tick.tick().await;
+            ticks += 1;
             let sched = load_schedule(&pool).await;
+            if sched.enabled && ticks.is_multiple_of(HIT_TRACK_EVERY_TICKS) {
+                track_hits(&pool).await;
+            }
             let Ok(parsed) = cron::Schedule::try_from(sched.cron.as_str()) else {
                 tracing::warn!(cron = %sched.cron, "invalid cron expression — skipping");
                 continue;
@@ -1816,6 +2083,123 @@ mod tests {
         assert!(s.etag.is_none() && s.last_sha256.is_none());
     }
 
+    fn stream(v: &[&str]) -> std::vec::IntoIter<String> {
+        v.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn unique_counts_merge_sorted_streams() {
+        let counts = unique_counts(vec![
+            stream(&["a.test", "b.test", "c.test", "d.test"]),
+            stream(&["b.test", "e.test"]),
+            stream(&["c.test", "c.test", "f.test"]),
+            stream(&[]),
+        ]);
+        assert_eq!(counts, [2, 1, 1, 0]);
+    }
+
+    #[test]
+    fn zone_files_round_trip_through_the_reader() {
+        let domains: HashSet<String> = ["b.test", "a.test", "c.test"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let dir = std::env::temp_dir().join(format!("aifw-zone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("z.rpz");
+        std::fs::write(
+            &path,
+            build_rpz(&domains, "nxdomain", None, "rpz.blocklist-1"),
+        )
+        .unwrap();
+        let read: Vec<String> = zone_domains(&path).unwrap().collect();
+        assert_eq!(read, ["a.test", "b.test", "c.test"]);
+        let redirect = dir.join("r.rpz");
+        std::fs::write(&redirect, build_rpz(&domains, "redirect", Some("::1"), "z")).unwrap();
+        assert_eq!(zone_domains(&redirect).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hit_tracking_survives_rdns_restarts() {
+        // First sighting starts tracking; existing hits count as recent.
+        assert_eq!(next_hit_state(None, None, None, 0, 100), (100, 0, None));
+        assert_eq!(
+            next_hit_state(None, None, None, 5, 100),
+            (100, 5, Some(100))
+        );
+        // Counter grew: a hit. Unchanged: no hit.
+        assert_eq!(
+            next_hit_state(Some(1), Some(5), Some(50), 9, 200),
+            (1, 9, Some(200))
+        );
+        assert_eq!(
+            next_hit_state(Some(1), Some(9), Some(200), 9, 300),
+            (1, 9, Some(200))
+        );
+        // rDNS restarted: counter went down.
+        assert_eq!(
+            next_hit_state(Some(1), Some(9), Some(200), 0, 400),
+            (1, 0, Some(200))
+        );
+        assert_eq!(
+            next_hit_state(Some(1), Some(9), Some(200), 2, 400),
+            (1, 2, Some(400))
+        );
+        assert_eq!(zone_source_id("rpz.blocklist-12."), Some(12));
+        assert_eq!(zone_source_id("rpz.custom."), None);
+    }
+
+    #[tokio::test]
+    async fn health_flags_follow_dates_hits_and_enabled_state() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        let src = create_source(&pool, new_source("https://a.example.com/l", None, None))
+            .await
+            .unwrap();
+        let now = unix_now();
+        let old = now - 40 * 86_400;
+        sqlx::query(
+            "UPDATE dns_blocklist_source SET enabled = 1, rule_count = 10, last_changed = ?, \
+             hit_tracking_since = ? WHERE id = ?",
+        )
+        .bind(old)
+        .bind(old)
+        .bind(src.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let s = load_source(&pool, src.id).await.unwrap();
+        assert!(s.stale && s.idle);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["stale"], true);
+        assert!(json.get("hits_seen").is_none());
+
+        sqlx::query(
+            "UPDATE dns_blocklist_source SET last_changed = ?, last_hit_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(src.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let s = load_source(&pool, src.id).await.unwrap();
+        assert!(!s.stale && !s.idle);
+
+        // Disabled lists are never flagged.
+        sqlx::query("UPDATE dns_blocklist_source SET enabled = 0, last_changed = ? WHERE id = ?")
+            .bind(old)
+            .bind(src.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!load_source(&pool, src.id).await.unwrap().stale);
+    }
+
     #[test]
     fn check_download_keeps_the_previous_zone_on_bad_bodies() {
         let list = "0.0.0.0 a.test\n";
@@ -1873,6 +2257,14 @@ mod tests {
             has_auth_key: false,
             auth_header: None,
             auth_key: None,
+            last_changed: None,
+            list_date: None,
+            unique_count: None,
+            last_hit_at: None,
+            hit_tracking_since: None,
+            hits_seen: None,
+            stale: false,
+            idle: false,
         };
         let now = 10_000;
         assert!(retry_due(
