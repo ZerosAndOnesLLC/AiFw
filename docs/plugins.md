@@ -61,7 +61,7 @@ The same configuration is available from the shell, plus the runtime views:
 ```sh
 aifw plugins list                       # enabled + runtime state
 aifw plugins show threat-feeds          # every setting, its value, and allowed values
-aifw plugins set threat-feeds refresh_hours=6 feeds=spamhaus-drop,feodo
+aifw plugins set threat-feeds refresh_hours=6 feeds=spamhaus-drop,dshield
 aifw plugins set notifier --secret ntfy_url=https://ntfy.sh/my-topic
 printf '%s' "$TOKEN" | aifw plugins set notifier --secret-stdin ntfy_token
 aifw plugins enable notifier            # waits for the API to confirm it started
@@ -84,9 +84,10 @@ redacted or passphrase-encrypted on export, like every other credential.
 
 ### Threat Intel Feeds
 
-- **Feeds.** The defaults (Spamhaus DROP v4/v6, Feodo, DShield) have a very
+- **Feeds.** The defaults (Spamhaus DROP v4/v6, DShield) have a very
   low false-positive rate. FireHOL Level 1 is a broader aggregate. CINS Army
-  is aggressive.
+  is aggressive. abuse.ch Feodo is off by default: it has held almost no
+  addresses since March 2026.
 - **Action.** *Block* drops matching traffic. *Log only* passes it but sends
   it to pflog, so you can see what would be blocked before you enforce.
 - **Direction.** *Inbound* stops listed addresses connecting in. *Inbound and

@@ -52,8 +52,9 @@ pub const CATALOG: &[Feed] = &[
         name: "abuse.ch Feodo Tracker",
         url: "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
         format: Format::Lines,
-        description: "Active botnet command-and-control servers (Dridex, Emotet, QakBot…).",
-        default_on: true,
+        description: "Botnet command-and-control servers (Dridex, Emotet, QakBot…). \
+                      Nearly empty since March 2026, so off by default (#780).",
+        default_on: false,
     },
     Feed {
         id: "dshield",

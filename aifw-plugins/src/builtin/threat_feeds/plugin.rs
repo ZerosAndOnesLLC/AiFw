@@ -681,10 +681,7 @@ mod tests {
     fn defaults_select_low_false_positive_feeds() {
         let cfg = config(&settings(json!({}))).unwrap();
         let ids: Vec<&str> = cfg.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["spamhaus-drop", "spamhaus-drop-v6", "feodo", "dshield"]
-        );
+        assert_eq!(ids, ["spamhaus-drop", "spamhaus-drop-v6", "dshield"]);
         assert_eq!(cfg.mode, Mode::Block);
         assert!(cfg.both_directions);
         assert_eq!(cfg.refresh, chrono::Duration::hours(12));
@@ -780,14 +777,10 @@ mod tests {
         let ctx = &t.ctx;
 
         // A previous run left one feed's list behind.
-        ctx.kv_set("list:feodo", "50.16.16.211/32\n10.0.0.0/8\n")
+        ctx.kv_set("list:dshield", "50.16.16.211/32\n10.0.0.0/8\n")
             .await
             .unwrap();
-        mark_fresh(
-            ctx,
-            &["spamhaus-drop", "spamhaus-drop-v6", "feodo", "dshield"],
-        )
-        .await;
+        mark_fresh(ctx, &["spamhaus-drop", "spamhaus-drop-v6", "dshield"]).await;
 
         let p = ThreatFeeds.start(&settings(json!({})), ctx).await.unwrap();
 
@@ -811,7 +804,7 @@ mod tests {
             .run_action("lookup", json!({"ip": "50.16.16.211"}), ctx)
             .await
             .unwrap();
-        assert_eq!(hit["listed_in"], json!(["abuse.ch Feodo Tracker"]));
+        assert_eq!(hit["listed_in"], json!(["DShield top attackers"]));
         assert_eq!(hit["blocked"], true);
         let miss = p
             .run_action("lookup", json!({"ip": "8.8.8.8"}), ctx)

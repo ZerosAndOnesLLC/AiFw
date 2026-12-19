@@ -308,21 +308,17 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             "domains",
         ),
         (
-            "Disconnect Tracking",
-            "tracking",
-            "https://v.firebog.net/hosts/Disconnect-Tracking.txt",
-            "domains",
-        ),
-        (
             "URLhaus",
             "malware",
-            "https://urlhaus.abuse.ch/downloads/hostfile/",
+            // abuse.ch's own export needs an Auth-Key since 2026-10-21 (#780);
+            // this mirror republishes it every 12 hours without one.
+            "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
             "hosts",
         ),
         (
-            "DigitalSide Threat",
+            "Prigent Malware",
             "malware",
-            "https://osint.digitalside.it/Threat-Intel/lists/latestdomains.txt",
+            "https://v.firebog.net/hosts/Prigent-Malware.txt",
             "domains",
         ),
         (
@@ -335,12 +331,6 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             "NoCoin Mining",
             "crypto",
             "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/hosts.txt",
-            "hosts",
-        ),
-        (
-            "CoinBlocker",
-            "crypto",
-            "https://zerodot1.gitlab.io/CoinBlockerLists/hosts",
             "hosts",
         ),
         (
@@ -357,12 +347,27 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ),
     ];
 
+    // New built-ins are inserted disabled. A built-in that already exists
+    // takes the current URL/format/category, so a catalog fix reaches
+    // existing installs; its enabled/action settings are left alone, and the
+    // stored hash is cleared so the next refresh rebuilds the zone. Rows a
+    // user added under the same name (built_in = 0) are never touched.
     for (name, category, url, format) in seeds {
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO dns_blocklist_source
+            INSERT INTO dns_blocklist_source
                 (name, category, url, format, enabled, action, built_in)
             VALUES (?, ?, ?, ?, 0, 'nxdomain', 1)
+            ON CONFLICT(name) DO UPDATE SET
+                category    = excluded.category,
+                url         = excluded.url,
+                format      = excluded.format,
+                last_sha256 = NULL,
+                last_error  = NULL
+            WHERE dns_blocklist_source.built_in = 1
+              AND (dns_blocklist_source.url <> excluded.url
+                   OR dns_blocklist_source.format <> excluded.format
+                   OR dns_blocklist_source.category <> excluded.category)
         "#,
         )
         .bind(name)
@@ -371,6 +376,44 @@ async fn seed_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .bind(format)
         .execute(pool)
         .await?;
+    }
+
+    retire_builtin_sources(pool).await
+}
+
+/// Built-in sources that were dropped from the catalog because the list is
+/// gone or no longer maintained (#780). Retired rows are deleted on startup
+/// together with their RPZ file, whatever their enabled state.
+const RETIRED_BUILTINS: &[&str] = &[
+    // firebog 404; the upstream Disconnect list was last updated in 2015
+    "Disconnect Tracking",
+    // osint.digitalside.it no longer answers
+    "DigitalSide Threat",
+    // zerodot1.gitlab.io now requires a GitLab login
+    "CoinBlocker",
+];
+
+/// Delete retired built-in rows (never user-added ones) and their RPZ files,
+/// then ask rDNS to reload if anything was removed
+async fn retire_builtin_sources(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut removed = 0usize;
+    for name in RETIRED_BUILTINS {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "DELETE FROM dns_blocklist_source WHERE built_in = 1 AND name = ? RETURNING id",
+        )
+        .bind(name)
+        .fetch_all(pool)
+        .await?;
+        for id in ids {
+            remove_blocklist_file(&rpz_path_for(id)).await;
+            tracing::info!("dns blocklists: retired built-in source {name:?} (id {id})");
+            removed += 1;
+        }
+    }
+    if removed > 0
+        && let Err(e) = trigger_rdns_reload().await
+    {
+        tracing::debug!("rdns reload after retiring sources: {e}");
     }
     Ok(())
 }
@@ -1296,6 +1339,64 @@ mod tests {
         ] {
             assert!(fetch(bad).await.is_err(), "should reject {bad}");
         }
+    }
+
+    async fn memory_pool() -> SqlitePool {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap()
+    }
+
+    /// #780: an install seeded with the old catalog gets the new URLs,
+    /// loses the retired lists, and keeps the operator's own settings and
+    /// any user-added row that shares a retired name.
+    #[tokio::test]
+    async fn reseed_updates_and_retires_builtins() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        // Recreate the pre-#780 state: old URLhaus URL (enabled, custom
+        // action) plus two retired built-ins and a user row named CoinBlocker.
+        sqlx::query(
+            "UPDATE dns_blocklist_source SET url = 'https://urlhaus.abuse.ch/downloads/hostfile/', \
+             enabled = 1, action = 'drop', last_sha256 = 'abc' WHERE name = 'URLhaus'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dns_blocklist_source (name, category, url, format, enabled, built_in) VALUES \
+             ('DigitalSide Threat', 'malware', 'https://osint.digitalside.it/x', 'domains', 1, 1), \
+             ('Disconnect Tracking', 'tracking', 'https://v.firebog.net/x', 'domains', 0, 1), \
+             ('CoinBlocker', 'crypto', 'https://mirror.example/coin', 'hosts', 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate(&pool).await.unwrap();
+
+        let all = load_all_sources(&pool).await;
+        let by_name = |n: &str| all.iter().find(|s| s.name == n);
+        let urlhaus = by_name("URLhaus").unwrap();
+        assert!(urlhaus.url.contains("malware-filter.gitlab.io"));
+        assert!(urlhaus.enabled, "operator's enabled flag survives");
+        assert_eq!(urlhaus.action, "drop", "operator's action survives");
+        assert!(
+            urlhaus.last_sha256.is_none(),
+            "hash cleared to force a rebuild"
+        );
+        assert!(by_name("DigitalSide Threat").is_none());
+        assert!(by_name("Disconnect Tracking").is_none());
+        let coin = by_name("CoinBlocker").expect("user row kept");
+        assert!(!coin.built_in);
+        assert_eq!(coin.url, "https://mirror.example/coin");
+        assert!(by_name("Prigent Malware").is_some_and(|s| !s.enabled));
+
+        // A third start changes nothing more.
+        migrate(&pool).await.unwrap();
+        assert_eq!(load_all_sources(&pool).await.len(), all.len());
     }
 
     #[test]
