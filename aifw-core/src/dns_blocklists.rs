@@ -22,7 +22,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
-use crate::outbound_http::{Client, Fetched};
+use crate::outbound_http::{
+    AUTH_KEY_PLACEHOLDER, Client, Fetched, apply_auth, scrub_key, validate_auth_header,
+    validate_auth_key,
+};
 
 /// Directory where per-source RPZ zone files are written for rDNS to load
 pub const RPZ_DIR: &str = "/usr/local/etc/rdns/rpz";
@@ -75,10 +78,19 @@ pub struct BlocklistSource {
     /// `ETag` of the body behind the current zone, sent as `If-None-Match`
     #[serde(skip)]
     pub etag: Option<String>,
+    /// Whether an API key is stored. The key itself is never returned
+    pub has_auth_key: bool,
+    /// Header the API key is sent in, if any (the key can also go in the
+    /// URL as `{auth_key}`)
+    pub auth_header: Option<String>,
+    /// The API key, sealed with [`crate::secrets::seal`]
+    #[serde(skip)]
+    pub auth_key: Option<String>,
 }
 
-/// Request body for creating a blocklist source (`POST` via the API)
-#[derive(Debug, Deserialize)]
+/// Request body for creating a blocklist source (`POST` via the API).
+/// `Debug` hides the API key
+#[derive(Deserialize)]
 pub struct NewBlocklistSource {
     /// Unique display name
     pub name: String,
@@ -96,6 +108,45 @@ pub struct NewBlocklistSource {
     pub action: String,
     /// Target IP, required when `action = "redirect"`
     pub redirect_ip: Option<String>,
+    /// Provider API key, write-only. Replaces `{auth_key}` in the URL and
+    /// is sent in `auth_header` when that is set
+    #[serde(default)]
+    pub auth_key: Option<String>,
+    /// Header to send the API key in (e.g. `Auth-Key`)
+    #[serde(default)]
+    pub auth_header: Option<String>,
+}
+
+impl std::fmt::Debug for NewBlocklistSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewBlocklistSource")
+            .field("name", &self.name)
+            .field("category", &self.category)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("redirect_ip", &self.redirect_ip)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "[redacted]"))
+            .field("auth_header", &self.auth_header)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for UpdateBlocklistSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateBlocklistSource")
+            .field("name", &self.name)
+            .field("category", &self.category)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("redirect_ip", &self.redirect_ip)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "[redacted]"))
+            .field("auth_header", &self.auth_header)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -106,8 +157,8 @@ fn default_action() -> String {
 }
 
 /// Partial-update request for a blocklist source — `None` fields keep their
-/// current value
-#[derive(Debug, Deserialize)]
+/// current value. `Debug` hides the API key
+#[derive(Deserialize)]
 pub struct UpdateBlocklistSource {
     /// New display name, if changing
     pub name: Option<String>,
@@ -123,6 +174,12 @@ pub struct UpdateBlocklistSource {
     pub action: Option<String>,
     /// New redirect target; empty string clears it, `None` keeps the current value
     pub redirect_ip: Option<String>,
+    /// New API key; empty string clears it, `None` keeps the current one
+    #[serde(default)]
+    pub auth_key: Option<String>,
+    /// New key header; empty string clears it, `None` keeps the current one
+    #[serde(default)]
+    pub auth_header: Option<String>,
 }
 
 /// Global refresh settings — a singleton row (`dns_blocklist_schedule`,
@@ -226,6 +283,10 @@ pub async fn migrate(pool: &SqlitePool) -> aifw_common::Result<()> {
     crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "last_attempt", "INTEGER")
         .await?;
     crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "etag", "TEXT").await?;
+    // Per-source provider API key (sealed) and the header it is sent in.
+    crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "auth_key", "TEXT").await?;
+    crate::schema::add_column_if_missing(pool, "dns_blocklist_source", "auth_header", "TEXT")
+        .await?;
 
     sqlx::query(
         r#"
@@ -479,6 +540,32 @@ pub fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a source's key settings and seal the key for storage. A URL
+/// with `{auth_key}` needs a key; an empty header means none
+fn check_auth(
+    url: &str,
+    key: Option<&str>,
+    header: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let key = key.map(str::trim).filter(|k| !k.is_empty());
+    let header = header.map(str::trim).filter(|h| !h.is_empty());
+    if let Some(k) = key {
+        validate_auth_key(k)?;
+    }
+    if let Some(h) = header {
+        validate_auth_header(h)?;
+    }
+    if url.contains(AUTH_KEY_PLACEHOLDER) && key.is_none() {
+        return Err(format!(
+            "the URL contains {AUTH_KEY_PLACEHOLDER}; set the provider's API key"
+        ));
+    }
+    let sealed = key
+        .map(|k| crate::secrets::seal(k).map_err(|e| format!("could not store the API key: {e}")))
+        .transpose()?;
+    Ok((sealed, header.map(str::to_string)))
+}
+
 /// Accept only the supported list formats: hosts, domains, adblock, rpz
 pub fn validate_format(format: &str) -> Result<(), String> {
     match format {
@@ -543,7 +630,7 @@ pub fn validate_pattern(p: &str) -> Result<(), String> {
 /// `CREATE TABLE` schema order and cover every field `row_to_source` reads.
 const DNS_BLOCKLIST_SOURCE_COLUMNS: &str = "id, name, category, url, format, enabled, \
     action, redirect_ip, last_updated, last_sha256, rule_count, last_error, built_in, \
-    last_attempt, etag";
+    last_attempt, etag, auth_key, auth_header";
 
 fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
     BlocklistSource {
@@ -562,6 +649,11 @@ fn row_to_source(row: &sqlx::sqlite::SqliteRow) -> BlocklistSource {
         built_in: row.get::<i64, _>("built_in") != 0,
         last_attempt: row.get("last_attempt"),
         etag: row.get("etag"),
+        has_auth_key: row
+            .get::<Option<String>, _>("auth_key")
+            .is_some_and(|k| !k.is_empty()),
+        auth_header: row.get("auth_header"),
+        auth_key: row.get("auth_key"),
     }
 }
 
@@ -696,11 +788,18 @@ pub async fn create_source(
     if req.name.trim().is_empty() {
         return Err("name required".into());
     }
+    // Only the sealed key is stored.
+    let (auth_key, auth_header) = check_auth(
+        &req.url,
+        req.auth_key.as_deref(),
+        req.auth_header.as_deref(),
+    )?;
     let res = sqlx::query(
         r#"
         INSERT INTO dns_blocklist_source
-            (name, category, url, format, enabled, action, redirect_ip, built_in)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            (name, category, url, format, enabled, action, redirect_ip, built_in,
+             auth_key, auth_header)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     "#,
     )
     .bind(&req.name)
@@ -710,6 +809,8 @@ pub async fn create_source(
     .bind(req.enabled as i64)
     .bind(&req.action)
     .bind(&req.redirect_ip)
+    .bind(&auth_key)
+    .bind(&auth_header)
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -748,10 +849,35 @@ pub async fn update_source(
     validate_action(&action)?;
     validate_redirect_ip(&action, redirect_ip.as_deref())?;
 
+    // Keys: `None` keeps the stored one, "" clears it.
+    let key_changed = req.auth_key.is_some();
+    let (auth_key, auth_header) = {
+        let current_key = match &req.auth_key {
+            Some(k) => Some(k.clone()),
+            None => existing
+                .auth_key
+                .as_deref()
+                .map(crate::secrets::open)
+                .transpose()
+                .map_err(|_| "the stored API key can't be read; set it again".to_string())?,
+        };
+        let header = req.auth_header.clone().or(existing.auth_header.clone());
+        check_auth(&url, current_key.as_deref(), header.as_deref())?
+    };
+    // A different list (or credentials) must not be answered with the old
+    // list's "not modified", nor skipped as unchanged.
+    let refetch = url != existing.url
+        || format != existing.format
+        || key_changed
+        || auth_header != existing.auth_header;
+
     sqlx::query(
         r#"
         UPDATE dns_blocklist_source
-           SET name=?, category=?, url=?, format=?, enabled=?, action=?, redirect_ip=?
+           SET name=?, category=?, url=?, format=?, enabled=?, action=?, redirect_ip=?,
+               auth_key=?, auth_header=?,
+               etag = CASE WHEN ? THEN NULL ELSE etag END,
+               last_sha256 = CASE WHEN ? THEN NULL ELSE last_sha256 END
          WHERE id=?
     "#,
     )
@@ -762,6 +888,10 @@ pub async fn update_source(
     .bind(enabled as i64)
     .bind(&action)
     .bind(&redirect_ip)
+    .bind(&auth_key)
+    .bind(&auth_header)
+    .bind(refetch)
+    .bind(refetch)
     .bind(id)
     .execute(pool)
     .await
@@ -864,9 +994,14 @@ fn http_client() -> Client {
 
 /// Download `url`, sending `etag` as `If-None-Match`. Errors carry the HTTP
 /// status and, for plain-text error bodies, what the server said
-async fn fetch(client: &Client, url: &str, etag: Option<&str>) -> Result<Fetched, String> {
+async fn fetch(
+    client: &Client,
+    url: &str,
+    etag: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<Fetched, String> {
     client
-        .get_text(url, etag, &[], MAX_DOWNLOAD_BYTES)
+        .get_text(url, etag, headers, MAX_DOWNLOAD_BYTES)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1117,7 +1252,32 @@ async fn refresh_source_with(pool: &SqlitePool, id: i64, accept_shrink: bool) ->
     let have_zone = rpz_path_for(id).exists();
     // Only ask "changed since?" about a body whose zone is still on disk.
     let etag = src.etag.as_deref().filter(|_| have_zone);
-    let (text, new_etag, content_type) = match fetch(&http_client(), &src.url, etag).await {
+    let key = match src
+        .auth_key
+        .as_deref()
+        .map(crate::secrets::open)
+        .transpose()
+    {
+        Ok(k) => k,
+        Err(_) => {
+            let e = "the stored API key can't be read; set it again".to_string();
+            record_error(pool, id, &e).await;
+            outcome.error = Some(e);
+            return outcome;
+        }
+    };
+    let (url, headers) = match apply_auth(&src.url, key.as_deref(), src.auth_header.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            record_error(pool, id, &e).await;
+            outcome.error = Some(e);
+            return outcome;
+        }
+    };
+    let fetched = fetch(&http_client(), &url, etag, &headers)
+        .await
+        .map_err(|e| scrub_key(&e, key.as_deref()));
+    let (text, new_etag, content_type) = match fetched {
         Ok(Fetched::NotModified) => {
             record_unchanged(pool, id).await;
             outcome.ok = true;
@@ -1477,7 +1637,7 @@ mod tests {
             "https://169.254.169.254/latest/meta-data/",
         ] {
             assert!(
-                fetch(&http_client(), bad, None).await.is_err(),
+                fetch(&http_client(), bad, None, &[]).await.is_err(),
                 "should reject {bad}"
             );
         }
@@ -1541,6 +1701,121 @@ mod tests {
         assert_eq!(load_all_sources(&pool).await.len(), all.len());
     }
 
+    fn new_source(url: &str, key: Option<&str>, header: Option<&str>) -> NewBlocklistSource {
+        NewBlocklistSource {
+            name: "Keyed".into(),
+            category: "malware".into(),
+            url: url.into(),
+            format: "hosts".into(),
+            enabled: false,
+            action: "nxdomain".into(),
+            redirect_ip: None,
+            auth_key: key.map(str::to_string),
+            auth_header: header.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn api_keys_are_sealed_write_only_and_required_by_the_placeholder() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        let url = "https://feeds.example.com/v2/{auth_key}/hosts.txt";
+
+        let e = create_source(&pool, new_source(url, None, None))
+            .await
+            .unwrap_err();
+        assert!(e.contains("{auth_key}"), "{e}");
+        assert!(
+            create_source(&pool, new_source(url, Some("bad key"), None))
+                .await
+                .is_err()
+        );
+        assert!(
+            create_source(&pool, new_source(url, Some("k1"), Some("Host")))
+                .await
+                .is_err()
+        );
+
+        let src = create_source(&pool, new_source(url, Some("s3cret-k1"), Some("Auth-Key")))
+            .await
+            .unwrap();
+        assert!(src.has_auth_key);
+        let stored = src.auth_key.clone().unwrap();
+        assert!(crate::secrets::is_sealed(&stored), "{stored}");
+        assert_eq!(crate::secrets::open(&stored).unwrap(), "s3cret-k1");
+        let json = serde_json::to_string(&src).unwrap();
+        assert!(
+            !json.contains("s3cret") && !json.contains(&stored),
+            "{json}"
+        );
+        assert!(json.contains("\"has_auth_key\":true"), "{json}");
+        let dbg = format!("{:?}", new_source(url, Some("s3cret-k1"), None));
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+
+        // Keeping the key across an unrelated edit, then clearing it.
+        let upd = |name: Option<&str>, key: Option<&str>| UpdateBlocklistSource {
+            name: name.map(str::to_string),
+            category: None,
+            url: None,
+            format: None,
+            enabled: None,
+            action: None,
+            redirect_ip: None,
+            auth_key: key.map(str::to_string),
+            auth_header: None,
+        };
+        let src = update_source(&pool, src.id, upd(Some("Renamed"), None))
+            .await
+            .unwrap();
+        assert!(src.has_auth_key && src.name == "Renamed");
+        assert!(
+            update_source(&pool, src.id, upd(None, Some("")))
+                .await
+                .is_err(),
+            "the URL still needs a key"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_url_forgets_the_old_lists_etag_and_hash() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.unwrap();
+        let src = create_source(&pool, new_source("https://a.example.com/l", None, None))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE dns_blocklist_source SET etag = 'e1', last_sha256 = 'h1' WHERE id = ?")
+            .bind(src.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rename = UpdateBlocklistSource {
+            name: Some("Other".into()),
+            category: None,
+            url: None,
+            format: None,
+            enabled: None,
+            action: None,
+            redirect_ip: None,
+            auth_key: None,
+            auth_header: None,
+        };
+        let s = update_source(&pool, src.id, rename).await.unwrap();
+        assert_eq!(s.etag.as_deref(), Some("e1"), "a rename keeps the cache");
+        let moved = UpdateBlocklistSource {
+            name: None,
+            category: None,
+            url: Some("https://b.example.com/l".into()),
+            format: None,
+            enabled: None,
+            action: None,
+            redirect_ip: None,
+            auth_key: None,
+            auth_header: None,
+        };
+        let s = update_source(&pool, src.id, moved).await.unwrap();
+        assert!(s.etag.is_none() && s.last_sha256.is_none());
+    }
+
     #[test]
     fn check_download_keeps_the_previous_zone_on_bad_bodies() {
         let list = "0.0.0.0 a.test\n";
@@ -1595,6 +1870,9 @@ mod tests {
             built_in: false,
             last_attempt: attempt,
             etag: None,
+            has_auth_key: false,
+            auth_header: None,
+            auth_key: None,
         };
         let now = 10_000;
         assert!(retry_due(

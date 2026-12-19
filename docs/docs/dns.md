@@ -114,6 +114,20 @@ A source has a name and a URL pointing at any standard hosts-file or domain-list
 
 Downloads must use a public `https://` URL. AiFw sends the list's last `ETag`, so a list that hasn't changed isn't downloaded again. A download that fails leaves the list's current version in place. A failed download shows the HTTP status and the server's plain-text explanation on the source. A download is also refused when it is a web page instead of a list, or when it contains no domains. A scheduled refresh also holds back a list that shrank by more than half; refresh it by hand to accept it. A failed source is retried after an hour instead of at the next scheduled run.
 
+### Lists that need an API key
+
+Some providers want a key. Set `auth_key` when you create or update a source. It is stored encrypted, and the API only ever reports `has_auth_key`. Put `{auth_key}` in the URL where the key goes, or set `auth_header` to send it in a header:
+
+```bash
+curl -X POST https://aifw.local/api/v1/dns/blocklists \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{ "name": "my-provider", "category": "malware", "format": "hosts",
+        "url": "https://feeds.example.com/v2/{auth_key}/hosts.txt",
+        "auth_key": "YOUR-KEY" }'
+```
+
+Send `"auth_key": ""` to remove the key. abuse.ch exports (URLhaus, ThreatFox) have needed a free Auth-Key since October 2026, with the key in the URL path. The built-in URLhaus source uses a public mirror that needs no key.
+
 ## DNSSEC
 
 Toggle validation with **DNSSEC Validation** under Services &rarr; DNS &rarr; Resolver, or `dnssec` on `PUT /api/v1/dns/resolver/config`. The setup wizard turns it **off** on new installs. An install whose config has no stored value uses the built-in default, `true`.

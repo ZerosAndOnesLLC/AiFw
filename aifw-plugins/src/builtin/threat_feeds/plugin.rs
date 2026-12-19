@@ -43,15 +43,37 @@ struct Settings {
     log_matches: bool,
     allowlist: Vec<String>,
     max_entries: i64,
+    custom_auth_key: Option<String>,
+    custom_auth_header: Option<String>,
 }
 
 /// A feed to download: a catalog entry or an operator URL.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Source {
     id: String,
     name: String,
+    /// The URL as configured, `{auth_key}` unexpanded: safe to show
     url: String,
     format: Format,
+    /// What is actually requested: `url` with the API key applied
+    fetch_url: String,
+    /// Extra request headers (the API key, when it goes in a header)
+    headers: Vec<(String, String)>,
+    /// The API key, for scrubbing it out of error messages
+    key: Option<String>,
+}
+
+/// Leaves out everything that can hold the API key
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("has_key", &self.key.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,14 +177,30 @@ fn config(s: &PluginSettings) -> Result<Config> {
             name: f.name.to_string(),
             url: f.url.to_string(),
             format: f.format,
+            fetch_url: f.url.to_string(),
+            headers: Vec::new(),
+            key: None,
         })
         .collect();
+    let key = s.custom_auth_key.filter(|k| !k.is_empty());
+    let header = s.custom_auth_header.filter(|h| !h.is_empty());
+    if let Some(k) = &key {
+        http::validate_auth_key(k).map_err(PluginError::Validation)?;
+    }
+    if let Some(h) = &header {
+        http::validate_auth_header(h).map_err(PluginError::Validation)?;
+    }
     for url in s.custom_urls {
+        let (fetch_url, headers) = http::apply_auth(&url, key.as_deref(), header.as_deref())
+            .map_err(|e| PluginError::Validation(format!("{url}: {e}")))?;
         sources.push(Source {
             id: custom_id(&url),
             name: url.clone(),
             url,
             format: Format::Lines,
+            fetch_url,
+            headers,
+            key: key.clone(),
         });
     }
     Ok(Config {
@@ -314,7 +352,7 @@ impl Inner {
         let now = Utc::now();
         let outcome = self
             .client
-            .get_text(&src.url, etag.as_deref(), &[], MAX_BODY)
+            .get_text(&src.fetch_url, etag.as_deref(), &src.headers, MAX_BODY)
             .await;
 
         meta.last_attempt = Some(now);
@@ -346,7 +384,8 @@ impl Inner {
                 }
             }
             Err(e) => {
-                meta.last_error = Some(e.to_string());
+                let e = http::scrub_key(&e.to_string(), src.key.as_deref());
+                meta.last_error = Some(e.clone());
                 format!("failed: {e}")
             }
         };
@@ -463,7 +502,21 @@ impl Plugin for ThreatFeeds {
                 .help("Lists to download. Entries from every selected list are combined.")
                 .group("Sources"),
             SettingField::list("custom_urls", "Custom feed URLs", ListItem::Url, 20)
-                .help("Extra https:// lists with one IP address or CIDR per line.")
+                .help(
+                    "Extra https:// lists with one IP address or CIDR per line. For a \
+                     provider that needs an API key, put {auth_key} where the key goes in \
+                     the URL, or set a key header below.",
+                )
+                .group("Sources"),
+            SettingField::text("custom_auth_key", "API key for custom feeds", 512)
+                .secret()
+                .help("Replaces {auth_key} in custom feed URLs. Stored encrypted.")
+                .group("Sources"),
+            SettingField::text("custom_auth_header", "Send the API key in header", 64)
+                .help(
+                    "Optional, e.g. Auth-Key or X-Api-Key. When set, custom feeds also \
+                     send the key in this header.",
+                )
                 .group("Sources"),
             SettingField::integer("refresh_hours", "Refresh every (hours)", 1, 168, 12)
                 .help("Feed publishers ask clients not to download more than once an hour.")
@@ -671,10 +724,18 @@ mod tests {
     use crate::schema;
 
     fn settings(v: Value) -> PluginSettings {
+        settings_with_secrets(v, json!({}))
+    }
+
+    fn settings_with_secrets(v: Value, secrets: Value) -> PluginSettings {
         let schema = ThreatFeeds.settings_schema();
-        let (values, _) =
-            schema::normalize(&schema, v.as_object().unwrap(), &serde_json::Map::new()).unwrap();
-        schema::effective(&schema, &values, &serde_json::Map::new())
+        let (values, secrets) = schema::normalize(
+            &schema,
+            v.as_object().unwrap(),
+            secrets.as_object().unwrap(),
+        )
+        .unwrap();
+        schema::effective(&schema, &values, &secrets)
     }
 
     #[test]
@@ -836,14 +897,16 @@ mod tests {
         // The SSRF guard refuses loopback feeds; test the fetch path
         // through the HTTP client with a LAN-allowing client instead.
         let srv = TestServer::bind().await;
-        let url = srv.url("/list.txt");
-        srv.run(vec![
+        // A keyed feed: key in the path and in a header.
+        let url = srv.url("/v2/{auth_key}/list.txt");
+        let seen = srv.run(vec![
             Reply::body(
                 200,
                 "# comment\nnot-an-address\n1.2.3.0/24\n5.6.7.8\n10.0.0.1\n",
             )
             .header("ETag", "\"abc\""),
         ]);
+        let (fetch_url, headers) = http::apply_auth(&url, Some("k9"), Some("Auth-Key")).unwrap();
         let inner = Arc::new(Inner {
             client: http::Client::new(NAME, FETCH_TIMEOUT, true),
             cfg: Config {
@@ -852,6 +915,9 @@ mod tests {
                     name: url.clone(),
                     url: url.clone(),
                     format: Format::Lines,
+                    fetch_url,
+                    headers,
+                    key: Some("k9".into()),
                 }],
                 mode: Mode::Block,
                 both_directions: false,
@@ -876,6 +942,32 @@ mod tests {
         assert_eq!(meta.entries, 3);
         assert_eq!(meta.skipped_lines, 1);
         assert_eq!(t.pf.get_table_entries(TABLE).await.unwrap().len(), 2);
+        let head = seen.lock().await[0].0.to_ascii_lowercase();
+        assert!(head.starts_with("get /v2/k9/list.txt "), "{head}");
+        assert!(head.contains("auth-key: k9"), "{head}");
+    }
+
+    #[test]
+    fn custom_feed_keys_are_validated_and_never_shown() {
+        let url = "https://feeds.example.com/v2/{auth_key}/ips.txt";
+        let err = config(&settings(json!({"custom_urls": [url]}))).unwrap_err();
+        assert!(err.to_string().contains("{auth_key}"), "{err}");
+        let key = json!({"custom_auth_key": "s3cret"});
+        let cfg = config(&settings_with_secrets(
+            json!({"custom_urls": [url], "custom_auth_header": "X-Api-Key"}),
+            key.clone(),
+        ))
+        .unwrap();
+        let src = cfg.sources.iter().find(|s| s.url == url).unwrap();
+        assert_eq!(src.fetch_url, "https://feeds.example.com/v2/s3cret/ips.txt");
+        assert!(!format!("{src:?}").contains("s3cret"));
+        assert!(
+            config(&settings_with_secrets(
+                json!({"custom_urls": [url], "custom_auth_header": "Host"}),
+                key,
+            ))
+            .is_err()
+        );
     }
 }
 

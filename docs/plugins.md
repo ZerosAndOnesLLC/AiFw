@@ -88,6 +88,10 @@ redacted or passphrase-encrypted on export, like every other credential.
   low false-positive rate. FireHOL Level 1 is a broader aggregate. CINS Army
   is aggressive. abuse.ch Feodo is off by default: it has held almost no
   addresses since March 2026.
+- **Keyed feeds.** For a custom feed URL that needs an API key, put
+  `{auth_key}` in the URL where the key goes, and set *API key for custom
+  feeds* (stored encrypted). Or name a header in *Send the API key in
+  header*. The key is removed from error messages and logs.
 - **Action.** *Block* drops matching traffic. *Log only* passes it but sends
   it to pflog, so you can see what would be blocked before you enforce.
 - **Direction.** *Inbound* stops listed addresses connecting in. *Inbound and

@@ -3,7 +3,8 @@
 //! [`PluginError`](crate::error::PluginError).
 
 pub use aifw_core::outbound_http::{
-    Client, Fetched, HttpError, check_destination, redact, user_agent,
+    AUTH_KEY_PLACEHOLDER, Client, Fetched, HttpError, apply_auth, check_destination, redact,
+    scrub_key, user_agent, validate_auth_header, validate_auth_key,
 };
 
 #[cfg(test)]

@@ -106,6 +106,88 @@ pub fn redact(e: reqwest::Error) -> String {
     }
 }
 
+/// Placeholder in a feed URL that is replaced by the feed's API key, for
+/// providers that take the key in the path (abuse.ch:
+/// `.../v2/files/exports/{auth_key}/<file>`).
+pub const AUTH_KEY_PLACEHOLDER: &str = "{auth_key}";
+
+/// Headers a feed's API key may not be sent in: the client manages these
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "cookie",
+    "if-none-match",
+    "user-agent",
+];
+
+/// Check an API key for a feed: 1–512 visible ASCII characters
+pub fn validate_auth_key(key: &str) -> std::result::Result<(), String> {
+    if key.is_empty() || key.len() > 512 {
+        return Err("API key must be 1–512 characters".into());
+    }
+    if !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("API key may only contain visible ASCII characters (no spaces)".into());
+    }
+    Ok(())
+}
+
+/// Check the header a feed's API key is sent in (e.g. `Auth-Key`,
+/// `X-Api-Key`, `Authorization`)
+pub fn validate_auth_header(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("key header must be 1–64 letters, digits or dashes".into());
+    }
+    if RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        return Err(format!("the key can't be sent in the {name} header"));
+    }
+    Ok(())
+}
+
+/// The URL and extra headers for requesting `url` with an optional API key.
+/// `{auth_key}` in the URL is replaced by the percent-encoded key; when
+/// `header` is set the key is also sent in that header. Fails when the URL
+/// needs a key and none is set.
+pub fn apply_auth(
+    url: &str,
+    key: Option<&str>,
+    header: Option<&str>,
+) -> std::result::Result<(String, Vec<(String, String)>), String> {
+    let key = key.filter(|k| !k.is_empty());
+    let url = match (url.contains(AUTH_KEY_PLACEHOLDER), key) {
+        (true, None) => {
+            return Err(format!(
+                "this URL contains {AUTH_KEY_PLACEHOLDER}; set the provider's API key"
+            ));
+        }
+        (true, Some(k)) => {
+            let encoded: String = url::form_urlencoded::byte_serialize(k.as_bytes()).collect();
+            url.replace(AUTH_KEY_PLACEHOLDER, &encoded)
+        }
+        (false, _) => url.to_string(),
+    };
+    let headers = match (header.filter(|h| !h.is_empty()), key) {
+        (Some(h), Some(k)) => vec![(h.to_string(), k.to_string())],
+        _ => Vec::new(),
+    };
+    Ok((url, headers))
+}
+
+/// Remove an API key (raw and percent-encoded) from text bound for an
+/// error message or a log line
+pub fn scrub_key(text: &str, key: Option<&str>) -> String {
+    let Some(key) = key.filter(|k| !k.is_empty()) else {
+        return text.to_string();
+    };
+    let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+    text.replace(key, "[key]").replace(&encoded, "[key]")
+}
+
 /// Result of a conditional GET.
 #[derive(Debug)]
 pub enum Fetched {
@@ -638,6 +720,44 @@ mod tests {
             panic!("expected a body");
         };
         assert_eq!(content_type.as_deref(), Some("text/html"));
+    }
+
+    #[test]
+    fn auth_keys_go_in_the_url_or_a_header_and_are_scrubbed() {
+        let (url, headers) = apply_auth(
+            "https://x.test/v2/{auth_key}/hosts.txt",
+            Some("a/b c"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://x.test/v2/a%2Fb+c/hosts.txt");
+        assert!(headers.is_empty());
+        let (url, headers) =
+            apply_auth("https://x.test/list", Some("k1"), Some("Auth-Key")).unwrap();
+        assert_eq!(url, "https://x.test/list");
+        assert_eq!(headers, [("Auth-Key".to_string(), "k1".to_string())]);
+        assert!(apply_auth("https://x.test/{auth_key}/f", None, None).is_err());
+        assert!(apply_auth("https://x.test/{auth_key}/f", Some(""), None).is_err());
+        assert_eq!(
+            apply_auth("https://x.test/f", None, Some("Auth-Key")).unwrap(),
+            ("https://x.test/f".to_string(), vec![])
+        );
+
+        assert_eq!(
+            scrub_key(
+                "GET https://x.test/v2/a%2Fb+c/f failed for a/b c",
+                Some("a/b c")
+            ),
+            "GET https://x.test/v2/[key]/f failed for [key]"
+        );
+        assert_eq!(scrub_key("nothing", None), "nothing");
+
+        assert!(validate_auth_key("abc123_-.~").is_ok());
+        assert!(validate_auth_key("has space").is_err());
+        assert!(validate_auth_key("").is_err());
+        assert!(validate_auth_header("X-Api-Key").is_ok());
+        assert!(validate_auth_header("Host").is_err());
+        assert!(validate_auth_header("Bad Header").is_err());
     }
 
     #[tokio::test]
